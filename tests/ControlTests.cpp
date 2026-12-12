@@ -58,6 +58,10 @@ TEST("Control.StartupCallback")
     BridgeClient client;
     require(client.start(fixtureBinding(source, Architecture::x64), assets("x64", "NyteraBridge.exe"), source));
     CHECK(require(decodeManifest(require(client.request(ControlCommand::inspect)))).parameters.size() == 1);
+    // A host timer polls on the message thread, even with the editor closed.
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 64; ++i) require(client.takeNotifications());
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(100));
 }
 TEST("Control.ParallelInstances")
 {

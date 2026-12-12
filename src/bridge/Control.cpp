@@ -23,6 +23,10 @@ static bool waitForIo(HANDLE event, std::chrono::steady_clock::time_point deadli
         PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
     }
 }
+static std::wstring requestEventName(const std::wstring& endpoint)
+{
+    return L"Local\\" + std::filesystem::path(endpoint).filename().wstring() + L"-request";
+}
 Result<Control> Control::server(const std::wstring& endpoint)
 {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -33,7 +37,10 @@ Result<Control> Control::server(const std::wstring& endpoint)
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &attributes);
     LocalFree(descriptor);
     if (pipe == INVALID_HANDLE_VALUE) return Failure{ErrorCode::io, "Cannot create bridge pipe " + std::to_string(GetLastError())};
-    return Control(pipe);
+    Control channel(pipe);
+    channel.wake.reset(CreateEventW(nullptr, FALSE, FALSE, requestEventName(endpoint).c_str()));
+    channel.notifyHelper = channel.wake.valid();
+    return channel;
 }
 Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::milliseconds timeout)
 {
@@ -41,7 +48,12 @@ Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::mill
     do
     {
         HANDLE pipe = CreateFileW(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) return Control(pipe);
+        if (pipe != INVALID_HANDLE_VALUE)
+        {
+            Control channel(pipe);
+            channel.wake.reset(OpenEventW(SYNCHRONIZE, FALSE, requestEventName(endpoint).c_str()));
+            return channel;
+        }
         auto error = GetLastError();
         if (error != ERROR_PIPE_BUSY && error != ERROR_FILE_NOT_FOUND) return Failure{ErrorCode::io, "Cannot connect bridge pipe " + std::to_string(error)};
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -84,9 +96,11 @@ Status Control::transfer(std::span<std::byte> bytes, bool writing, std::chrono::
         auto amount = static_cast<DWORD>(std::min<size_t>(bytes.size(), 1024 * 1024));
         BOOL success = writing ? WriteFile(pipe.get(), bytes.data(), amount, &transferred, &operation)
                                : ReadFile(pipe.get(), bytes.data(), amount, &transferred, &operation);
+        if (!success && GetLastError() != ERROR_IO_PENDING) return Failure{ErrorCode::disconnected, "Helper pipe disconnected"};
+        // A large write may need the helper to read before it can complete.
+        if (writing && notifyHelper) SetEvent(wake.get());
         if (!success)
         {
-            if (GetLastError() != ERROR_IO_PENDING) return Failure{ErrorCode::disconnected, "Helper pipe disconnected"};
             if (*cancelled) CancelIoEx(pipe.get(), &operation);
             if (!waitForIo(event.get(), deadline))
             {

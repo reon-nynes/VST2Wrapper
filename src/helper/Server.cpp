@@ -45,7 +45,13 @@ public:
                 DispatchMessageW(&message);
             }
             serviceRequest(false);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (!running) break;
+            // Wake for host requests and window messages without delaying the host UI by a timer tick.
+            auto wake = channel.requestEvent();
+            if (wake)
+                MsgWaitForMultipleObjectsEx(1, &wake, editor ? 20 : 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         return exitCode;
     }

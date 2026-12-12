@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(NyteraVST2Wrapper VERSION 0.2.0 LANGUAGES C CXX)
+project(NyteraVST2Wrapper VERSION 0.3.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Nytera requires Windows and the MSVC toolchain")

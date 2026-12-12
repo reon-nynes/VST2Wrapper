@@ -17,6 +17,8 @@ Export runs with the shipped templates and helpers. A compiler is required to bu
 
 Each output has a permanent binding. Converting different source bytes creates a different plugin identity. Regenerating with the same DLL preserves source-derived class and parameter IDs. Renaming the generated file preserves its identity.
 
+Version 0.3.0 reduces UI stalls in hosts such as Audcore by waking the helper when a control request arrives, even with the editor closed. Regenerate older conversions from the same source DLL to embed the fix. Close your host before replacing a loaded VST3.
+
 The source's installation, activation, external data and installed runtimes remain prerequisites when the source relies on them. The import report lists statically declared DLL imports. Additional files loaded dynamically can be identified by the source's own diagnostics. Select portable support files where applicable and retest.
 
 ## State, cache and recovery
@@ -78,14 +80,14 @@ Core code is organized under `src/common`, `src/bridge`, `src/helper`, `src/pack
 The Windows release workflow runs when a `v*` tag is pushed or a GitHub release is published. It builds the x64 generator and templates plus both helper architectures on Windows Server 2022, runs the native test suites, and attaches the Windows ZIP, matching source ZIP and SHA-256 checksums to the tagged release. A manual workflow run on a branch uploads build artifacts for verification.
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 The Windows ZIP contains the staged application and runtime assets. The source ZIP includes the tagged project, patched JUCE sources, the pinned VST2 SDK and dependency Git metadata for an offline dependency rebuild. Build it with the same `scripts/Build.ps1` command. Packaging can also run locally after committing the source and building Release.
 
 ```powershell
-pwsh -File scripts/Package.ps1 -Version v0.2.0
+pwsh -File scripts/Package.ps1 -Version v0.3.0
 ```
 
 ## License
