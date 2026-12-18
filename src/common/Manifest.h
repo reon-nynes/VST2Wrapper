@@ -38,7 +38,7 @@ struct PayloadEntry
 
 struct Manifest
 {
-    uint32_t schemaVersion = 2;
+    uint32_t schemaVersion = 4;
     Id128 conversionId {}, processorId {}, controllerId {};
     Hash256 sourceHash {};
     uint32_t sourceUniqueId = 0;
@@ -57,6 +57,8 @@ struct Manifest
     double tailSeconds = 0;
     std::vector<PayloadEntry> payloads;
     ProgramInfo programs;
+    bool shareBridge = false;
+    bool shareArchitecture = false;
     bool operator==(const Manifest&) const = default;
 };
 

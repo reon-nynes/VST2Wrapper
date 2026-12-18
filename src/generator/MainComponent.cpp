@@ -62,13 +62,18 @@ MainComponent::MainComponent(const juce::StringArray& arguments)
     assets = RuntimeAssets::fromDirectory(pathOf(application.getFullPathName()));
     for (auto* component : std::initializer_list<juce::Component*>{&heading, &instruction, &sourceLabel, &supportLabel, &outputLabel,
         &status, &sourcePath, &supportPath, &outputPath, &report, &sourceBrowse, &supportBrowse, &outputBrowse,
-        &inspectButton, &previewButton, &generateButton, &cancelButton, &progress}) addAndMakeVisible(component);
+        &bridgeLabel, &bridgeMode, &inspectButton, &previewButton, &generateButton, &cancelButton, &progress}) addAndMakeVisible(component);
     heading.setText("Nytera VST2 Wrapper", juce::dontSendNotification);
     heading.setFont(juce::FontOptions(25.0f));
     instruction.setText("Bind one legacy DLL to a single 64-bit VST3 with its original editor.", juce::dontSendNotification);
     sourceLabel.setText("Source DLL", juce::dontSendNotification);
     supportLabel.setText("Support files (optional)", juce::dontSendNotification);
     outputLabel.setText("Output file", juce::dontSendNotification);
+    bridgeLabel.setText("Bridge process", juce::dontSendNotification);
+    bridgeMode.addItem("One per instance (isolated)", 1);
+    bridgeMode.addItem("One per plugin (a crash stops all its instances)", 2);
+    bridgeMode.addItem("One per architecture (a crash stops all plugins sharing it)", 3);
+    bridgeMode.setSelectedId(1, juce::dontSendNotification);
     report.setMultiLine(true); report.setReadOnly(true); report.setScrollbarsShown(true);
     report.setText("Choose or drop a VST2 DLL, then inspect it.\n\nEach generated file permanently binds that DLL and its matched runtime.");
     sourceBrowse.onClick = [this] { browse(sourcePath, false, false); };
@@ -104,7 +109,8 @@ void MainComponent::resized()
         label.setBounds(22, y, 155, 28); path.setBounds(181, y, getWidth() - 340, 28); button.setBounds(getWidth() - 147, y, 125, 28);
     };
     row(93, sourceLabel, sourcePath, sourceBrowse); row(133, supportLabel, supportPath, supportBrowse); row(173, outputLabel, outputPath, outputBrowse);
-    report.setBounds(22, 220, getWidth() - 44, getHeight() - 344);
+    bridgeLabel.setBounds(22, 213, 155, 28); bridgeMode.setBounds(181, 213, getWidth() - 203, 28);
+    report.setBounds(22, 250, getWidth() - 44, getHeight() - 374);
     progress.setBounds(22, getHeight() - 111, getWidth() - 44, 18); status.setBounds(22, getHeight() - 86, getWidth() - 44, 28);
     inspectButton.setBounds(22, getHeight() - 46, 110, 28); previewButton.setBounds(144, getHeight() - 46, 170, 28);
     generateButton.setBounds(getWidth() - 295, getHeight() - 46, 150, 28); cancelButton.setBounds(getWidth() - 133, getHeight() - 46, 111, 28);
@@ -129,14 +135,14 @@ void MainComponent::beginWork()
     busy = true; cancelled = false; workProgress = 0;
     status.setText("Working with the matched source helper", juce::dontSendNotification);
     for (auto* component : std::initializer_list<juce::Component*>{&sourcePath, &supportPath, &outputPath, &sourceBrowse, &supportBrowse,
-        &outputBrowse, &inspectButton, &previewButton, &generateButton}) component->setEnabled(false);
+        &outputBrowse, &bridgeMode, &inspectButton, &previewButton, &generateButton}) component->setEnabled(false);
     cancelButton.setEnabled(true);
 }
 void MainComponent::finishWork(const juce::String& message)
 {
     busy = false;
     for (auto* component : std::initializer_list<juce::Component*>{&sourcePath, &supportPath, &outputPath, &sourceBrowse, &supportBrowse,
-        &outputBrowse, &inspectButton, &previewButton, &generateButton}) component->setEnabled(true);
+        &outputBrowse, &bridgeMode, &inspectButton, &previewButton, &generateButton}) component->setEnabled(true);
     cancelButton.setEnabled(false); status.setText(message, juce::dontSendNotification);
     { std::lock_guard lock(workMutex); workMessage.clear(); activePreview.reset(); }
 }
@@ -177,7 +183,8 @@ void MainComponent::generate(bool preview)
 {
     if (busy) return;
     if (sourcePath.getText().isEmpty() || (!preview && outputPath.getText().isEmpty())) { status.setText("Choose a source DLL and destination file.", juce::dontSendNotification); return; }
-    ConversionRequest request {pathOf(sourcePath.getText()), pathOf(supportPath.getText()), pathOf(outputPath.getText()), inspected};
+    auto mode = bridgeMode.getSelectedId();
+    ConversionRequest request {pathOf(sourcePath.getText()), pathOf(supportPath.getText()), pathOf(outputPath.getText()), inspected, mode == 2, mode == 3};
     beginWork();
     worker = std::jthread([this, request = std::move(request), preview]() mutable
     {

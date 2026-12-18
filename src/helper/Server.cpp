@@ -8,13 +8,15 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <objbase.h>
 
 namespace nytera
 {
 class HelperServer
 {
 public:
-    HelperServer(Control channel, std::string token) : channel(std::move(channel)), token(std::move(token))
+    HelperServer(Control channel, std::string token, DWORD hostPid, bool shareArchitecture)
+        : channel(std::move(channel)), token(std::move(token)), hostPid(hostPid), shareArchitecture(shareArchitecture)
     {
     }
     ~HelperServer()
@@ -26,6 +28,7 @@ public:
     }
     int run()
     {
+        if (hostPid) return runBroker();
         mainThread = GetCurrentThreadId();
         while (running)
         {
@@ -33,7 +36,10 @@ public:
             if (editor && now >= nextIdle)
             {
                 editor->idle();
-                nextIdle = now + std::chrono::milliseconds(20);
+                nextIdle = now + std::chrono::nanoseconds(1'000'000'000 / 60);
+                // A source may change its layout without issuing audioMasterIOChanged.
+                std::unique_lock lock(sourceMutex, std::try_to_lock);
+                if (lock && topologyChanged()) SetEvent(channel.notificationEvent());
             }
             auto pending = pendingSize.exchange(0);
             if (editor && pending) editor->resize({static_cast<uint32_t>(pending >> 32), static_cast<uint32_t>(pending)});
@@ -46,16 +52,45 @@ public:
             }
             serviceRequest(false);
             if (!running) break;
-            // Wake for host requests and window messages without delaying the host UI by a timer tick.
             auto wake = channel.requestEvent();
-            if (wake)
-                MsgWaitForMultipleObjectsEx(1, &wake, editor ? 20 : 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            else
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            DWORD timeout = INFINITE;
+            if (editor)
+            {
+                auto wait = std::chrono::ceil<std::chrono::milliseconds>(nextIdle - std::chrono::steady_clock::now());
+                timeout = static_cast<DWORD>(std::max<int64_t>(0, wait.count()));
+            }
+            if (MsgWaitForMultipleObjectsEx(1, &wake, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) return 1;
         }
         return exitCode;
     }
 private:
+    int runBroker()
+    {
+        // Sandboxed hosts may have no application-owned job to clean up a shared helper.
+        Handle host(OpenProcess(SYNCHRONIZE, FALSE, hostPid));
+        Handle shutdown(OpenEventW(SYNCHRONIZE, FALSE, brokerStopName(token).c_str()));
+        if (!host.valid() || !shutdown.valid()) return 1;
+        // Keep the same pipe name reserved between modules. A pending read wakes on client close.
+        for (;;)
+        {
+            auto accepted = channel.accept(std::chrono::hours(24), host.get(), shutdown.get());
+            auto* error = std::get_if<Failure>(&accepted);
+            if (error && error->code == ErrorCode::timeout) continue;
+            if (error) return 0;
+            if (channel.clientIs(hostPid))
+            {
+                for (;;)
+                {
+                    auto incoming = channel.receive(std::chrono::seconds(10));
+                    auto* request = std::get_if<Frame>(&incoming);
+                    if (!request) break;
+                    auto sent = channel.send(handle(std::move(*request)), std::chrono::seconds(10));
+                    if (std::holds_alternative<Failure>(sent)) break;
+                }
+            }
+            if (!channel.disconnect()) return 1;
+        }
+    }
     void serviceRequest(bool nested)
     {
         if (!running || handlingRequest || (nested && deferredRequest)) return;
@@ -92,6 +127,24 @@ private:
         auto sent = channel.send(response, std::chrono::seconds(10));
         if (std::holds_alternative<Failure>(sent)) { running = false; exitCode = 1; }
     }
+    bool topologyChanged() const
+    {
+        auto* effect = instance->native();
+        return effect->num_inputs != static_cast<int32_t>(actual.inputs.size()) || effect->num_outputs != static_cast<int32_t>(actual.outputs.size())
+            || effect->num_params != static_cast<int32_t>(actual.parameters.size())
+            || std::max(1, effect->num_programs) != static_cast<int32_t>(actual.programs.names.size());
+    }
+    void checkTopology()
+    {
+        if (!topologyChanged()) return;
+        if (audio) audio->fail();
+        throw Failure{ErrorCode::unsupported, "Source topology changed. Reopen the same conversion to retry."};
+    }
+    void queueNotification(const HostNotification& event)
+    {
+        if (!notifications->push(event)) notificationOverflow = true;
+        SetEvent(channel.notificationEvent());
+    }
     void postNotification(HostNotification event)
     {
         if (event.opcode == VST_HOST_OPCODE_EDITOR_RESIZE && event.index > 0 && event.value > 0)
@@ -112,14 +165,14 @@ private:
                 if (!event.value) return;
             }
         }
-        if (!notifications->push(event)) notificationOverflow = true;
+        queueNotification(event);
     }
     void closeGestures()
     {
         for (uint32_t index = 0; index < actual.parameters.size(); ++index)
         {
             auto id = activeGestures[index].exchange(0);
-            if (id && !notifications->push({44, static_cast<int32_t>(index), static_cast<int64_t>(id), 0})) notificationOverflow = true;
+            if (id) queueNotification({44, static_cast<int32_t>(index), static_cast<int64_t>(id), 0});
         }
     }
     Frame handle(Frame request)
@@ -127,6 +180,29 @@ private:
         Frame response {request.command, request.requestId, false, {}};
         try
         {
+            if (hostPid)
+            {
+                Reader reader(request.payload);
+                if (request.command != ControlCommand::attach || reader.text() != token)
+                    throw Failure{ErrorCode::invalidData, "Invalid shared helper request"};
+                auto sessionToken = hex(reader.array<16>());
+                reader.finish();
+                auto connected = Control::connect(utf8Path(controlEndpoint(sessionToken)).wstring(), std::chrono::seconds(1));
+                if (auto* failure = std::get_if<Failure>(&connected)) throw *failure;
+                // Each editor needs its own message loop, including during a modal drag.
+                std::thread worker([pipe = std::get<Control>(std::move(connected)), sessionToken, shared = shareArchitecture]() mutable
+                {
+                    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
+                    HelperServer(std::move(pipe), sessionToken, 0, shared).run();
+                    CoUninitialize();
+                });
+                auto threadId = GetThreadId(worker.native_handle());
+                worker.detach();
+                Writer writer;
+                writer.number(threadId);
+                response.payload = std::move(writer.bytes);
+                return response;
+            }
             if (request.command == ControlCommand::hello)
             {
                 if (instance) throw Failure{ErrorCode::invalidData, "Duplicate startup request"};
@@ -137,7 +213,14 @@ private:
                 reader.finish();
                 if (auto* failure = std::get_if<Failure>(&binding)) throw *failure;
                 expected = std::get<Manifest>(std::move(binding));
-                std::filesystem::current_path(source.parent_path());
+                if (expected.shareArchitecture != shareArchitecture)
+                    throw Failure{ErrorCode::identity, "Bridge sharing mode does not match the conversion"};
+                // A process-wide working directory cannot follow several DLLs.
+                if (!shareArchitecture)
+                {
+                    static const auto boundSource = [&] { std::filesystem::current_path(source.parent_path()); return source; }();
+                    if (boundSource != source) throw Failure{ErrorCode::identity, "Shared helper cannot switch its source DLL"};
+                }
                 auto loaded = Vst2Instance::open(source);
                 if (auto* failure = std::get_if<Failure>(&loaded)) throw *failure;
                 instance = std::get<std::unique_ptr<Vst2Instance>>(std::move(loaded));
@@ -176,8 +259,10 @@ private:
                     if (parent > UINTPTR_MAX) throw Failure{ErrorCode::invalidData, "Host window handle is out of range"};
                     editor = std::make_unique<EditorHost>(*instance);
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     auto opened = editor->open(reinterpret_cast<HWND>(static_cast<uintptr_t>(parent)));
                     if (auto* failure = std::get_if<Failure>(&opened)) throw *failure;
+                    checkTopology();
                     Writer writer;
                     writer.number(editor->size().width); writer.number(editor->size().height);
                     response.payload = std::move(writer.bytes);
@@ -201,6 +286,7 @@ private:
                     if (config.inputs != actual.inputs.size() || config.outputs != actual.outputs.size())
                         throw Failure{ErrorCode::invalidData, "Requested channels differ from source topology"};
                     audio.reset();
+                    checkTopology();
                     auto saved = instance->captureState();
                     if (auto* failure = std::get_if<Failure>(&saved)) throw *failure;
                     auto mapped = SharedAudio::open(name, config);
@@ -219,16 +305,11 @@ private:
                 }
                 case ControlCommand::poll:
                 {
+                    ResetEvent(channel.notificationEvent());
                     if (notificationOverflow) throw Failure{ErrorCode::plugin, "Source notification queue overflow"};
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     auto* effect = instance->native();
-                    if (effect->num_inputs != static_cast<int32_t>(actual.inputs.size()) || effect->num_outputs != static_cast<int32_t>(actual.outputs.size())
-                        || effect->num_params != static_cast<int32_t>(actual.parameters.size())
-                        || std::max(1, effect->num_programs) != static_cast<int32_t>(actual.programs.names.size()))
-                    {
-                        if (audio) audio->fail();
-                        throw Failure{ErrorCode::unsupported, "Source topology changed. Reopen the same conversion to retry."};
-                    }
                     std::vector<HostNotification> pending;
                     HostNotification notification;
                     uint32_t drained = 0;
@@ -278,6 +359,7 @@ private:
                         parameters.push_back({reader.number<uint32_t>(), 0, reader.real32(), reader.number<uint32_t>(), reader.number<uint64_t>()});
                     reader.finish();
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     for (const auto& event : parameters)
                     {
                         auto applied = instance->applyParameter(event);
@@ -299,6 +381,7 @@ private:
                     Reader reader(request.payload);
                     auto index = reader.number<uint32_t>(); reader.finish();
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     auto text = instance->parameterDisplay(index);
                     if (auto* failure = std::get_if<Failure>(&text)) throw *failure;
                     Writer writer;
@@ -309,6 +392,7 @@ private:
                 case ControlCommand::programs:
                 {
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     auto programs = instance->programInfo();
                     if (auto* failure = std::get_if<Failure>(&programs)) throw *failure;
                     response.payload = encodePrograms(std::get<ProgramInfo>(programs));
@@ -324,6 +408,7 @@ private:
                     reader.finish();
                     std::sort(parameters.begin(), parameters.end(), [](const auto& a, const auto& b) { return a.sequence < b.sequence; });
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     for (const auto& parameter : parameters)
                     {
                         auto applied = instance->applyParameter(parameter);
@@ -343,6 +428,7 @@ private:
                     reader.finish();
                     if (auto* failure = std::get_if<Failure>(&state)) throw *failure;
                     std::lock_guard lock(sourceMutex);
+                    checkTopology();
                     auto restored = instance->restoreState(std::get<StateEnvelope>(state), barrier);
                     if (auto* failure = std::get_if<Failure>(&restored)) throw *failure;
                     if (audio) audio->acknowledgeState(barrier);
@@ -381,6 +467,8 @@ private:
     }
     Control channel;
     std::string token;
+    DWORD hostPid;
+    bool shareArchitecture;
     std::unique_ptr<Vst2Instance> instance;
     std::unique_ptr<EditorHost> editor;
     std::unique_ptr<AudioWorker> audio;
@@ -400,11 +488,11 @@ private:
     std::chrono::steady_clock::time_point nextIdle {};
 };
 
-int runHelperServer(const std::wstring& endpoint, const std::string& token)
+int runHelperServer(const std::wstring& endpoint, const std::string& token, uint32_t hostPid, bool shareArchitecture)
 {
-    auto connected = Control::connect(endpoint, std::chrono::seconds(60));
+    auto connected = hostPid ? Control::server(endpoint) : Control::connect(endpoint, std::chrono::seconds(60));
     if (std::holds_alternative<Failure>(connected)) return 1;
-    HelperServer server(std::get<Control>(std::move(connected)), token);
+    HelperServer server(std::get<Control>(std::move(connected)), token, hostPid, shareArchitecture);
     return server.run();
 }
 }

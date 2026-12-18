@@ -28,6 +28,8 @@ TEST("Manifest.RoundTrip")
     auto bytes = encodeManifest(manifest);
     CHECK(bytes.size() > 100);
     CHECK(require(decodeManifest(bytes)) == manifest);
+    bytes[bytes.size() - 2] = bytes.back() = std::byte{1};
+    CHECK(std::holds_alternative<Failure>(decodeManifest(bytes)));
 }
 TEST("Manifest.InfiniteTail")
 {
@@ -43,7 +45,15 @@ TEST("Manifest.ProgramMetadata")
 }
 TEST("Manifest.LegacyVersion")
 {
-    auto manifest = assignBindingIds(example()); manifest.schemaVersion = 1;
+    auto manifest = assignBindingIds(example());
+    CHECK(!manifest.shareBridge && !manifest.shareArchitecture);
+    for (auto version : {1u, 2u})
+    {
+        manifest.schemaVersion = version;
+        CHECK(require(decodeManifest(encodeManifest(manifest))) == manifest);
+    }
+    manifest.schemaVersion = 3;
+    manifest.shareBridge = true;
     CHECK(require(decodeManifest(encodeManifest(manifest))) == manifest);
 }
 

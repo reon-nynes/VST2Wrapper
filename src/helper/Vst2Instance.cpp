@@ -268,7 +268,8 @@ Status Vst2Instance::process(AudioBlockView block, EventBlockView midi, const Tr
 {
     if (!prepared || block.samples > config.maximumBlock || block.inputs.size() != static_cast<size_t>(effect->num_inputs)
         || block.outputs.size() != static_cast<size_t>(effect->num_outputs) || midi.input.size() > 4096
-        || effect->num_params != static_cast<int32_t>(parameterSequences.size()))
+        || effect->num_params != static_cast<int32_t>(parameterSequences.size())
+        || (binding && std::max(1, effect->num_programs) != static_cast<int32_t>(binding->programs.names.size())))
         return Failure{ErrorCode::plugin, "Source topology or processing bounds changed"};
     processing = this; processTransport = &transport; processEvents = &midi;
     processingSamples = block.samples; invalidOutputEvents = false;

@@ -1,5 +1,7 @@
 #include "Vst2Instance.h"
 #include "Server.h"
+#include <cerrno>
+#include <cwchar>
 #include <iostream>
 #include <objbase.h>
 int wmain(int argc, wchar_t** argv)
@@ -8,6 +10,16 @@ int wmain(int argc, wchar_t** argv)
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     int result = 1;
+    if (argc == 5 && (std::wstring(argv[1]) == L"--broker" || std::wstring(argv[1]) == L"--architecture"))
+    {
+        wchar_t* end = nullptr;
+        errno = 0;
+        auto pid = std::wcstoul(argv[4], &end, 10);
+        if (!errno && pid && !*end && argv[4][0] >= L'1' && argv[4][0] <= L'9')
+            result = nytera::runHelperServer(argv[2], nytera::pathUtf8(std::filesystem::path(argv[3])), pid, std::wstring(argv[1]) == L"--architecture");
+        CoUninitialize();
+        return result;
+    }
     if (argc == 4 && std::wstring(argv[1]) == L"--serve")
     {
         result = nytera::runHelperServer(argv[2], nytera::pathUtf8(std::filesystem::path(argv[3])));

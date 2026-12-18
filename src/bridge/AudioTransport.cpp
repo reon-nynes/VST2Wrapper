@@ -246,9 +246,10 @@ bool AudioTransport::waitForOutput(uint32_t index, uint64_t sequence, uint32_t f
                 && slot.frames == frames && memory->outputMidi(index).valid();
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
         if (remaining <= 0) return false;
-        HANDLE handles[] {stopEvent, memory->doneEvent()};
-        auto result = WaitForMultipleObjects(stopEvent ? 2 : 1, stopEvent ? handles : handles + 1, FALSE, static_cast<DWORD>(remaining));
-        if (result != WAIT_OBJECT_0 + (stopEvent ? 1 : 0)) return false;
+        HANDLE handles[] {worker.get(), stopEvent, memory->doneEvent()};
+        const DWORD first = worker.valid() ? 0 : stopEvent ? 1 : 2;
+        auto result = WaitForMultipleObjects(3 - first, handles + first, FALSE, static_cast<DWORD>(remaining));
+        if (result != WAIT_OBJECT_0 + 2 - first) return false;
     }
 }
 ProcessResult AudioTransport::process(AudioBlockView block, EventBlockView events, const TransportSnapshot& transport) noexcept

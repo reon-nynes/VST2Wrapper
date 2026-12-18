@@ -29,6 +29,11 @@ static std::wstring requestEventName(const std::wstring& endpoint)
 }
 Result<Control> Control::server(const std::wstring& endpoint)
 {
+    Control channel;
+    auto name = requestEventName(endpoint);
+    channel.wake.reset(CreateEventW(nullptr, FALSE, FALSE, name.c_str()));
+    channel.notifications.reset(CreateEventW(nullptr, TRUE, FALSE, (name + L"-notifications").c_str()));
+    if (!channel.wake.valid() || !channel.notifications.valid()) return Failure{ErrorCode::io, "Cannot create bridge events"};
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
         return Failure{ErrorCode::io, "Cannot create pipe security descriptor"};
@@ -37,12 +42,11 @@ Result<Control> Control::server(const std::wstring& endpoint)
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &attributes);
     LocalFree(descriptor);
     if (pipe == INVALID_HANDLE_VALUE) return Failure{ErrorCode::io, "Cannot create bridge pipe " + std::to_string(GetLastError())};
-    Control channel(pipe);
-    channel.wake.reset(CreateEventW(nullptr, FALSE, FALSE, requestEventName(endpoint).c_str()));
-    channel.notifyHelper = channel.wake.valid();
+    channel.pipe.reset(pipe);
+    channel.notifyHelper = true;
     return channel;
 }
-Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::milliseconds timeout)
+Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::milliseconds timeout, DWORD expectedServerPid)
 {
     auto deadline = std::chrono::steady_clock::now() + timeout;
     do
@@ -51,7 +55,19 @@ Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::mill
         if (pipe != INVALID_HANDLE_VALUE)
         {
             Control channel(pipe);
-            channel.wake.reset(OpenEventW(SYNCHRONIZE, FALSE, requestEventName(endpoint).c_str()));
+            auto name = requestEventName(endpoint);
+            channel.wake.reset(OpenEventW(expectedServerPid ? EVENT_MODIFY_STATE : SYNCHRONIZE, FALSE, name.c_str()));
+            if (!channel.wake.valid()) return Failure{ErrorCode::io, "Cannot open bridge request event"};
+            if (expectedServerPid)
+            {
+                ULONG serverPid = 0;
+                if (!GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid != expectedServerPid)
+                    return Failure{ErrorCode::identity, "Unexpected bridge server process"};
+                channel.notifyHelper = true;
+                return channel;
+            }
+            channel.notifications.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, (name + L"-notifications").c_str()));
+            if (!channel.notifications.valid()) return Failure{ErrorCode::io, "Cannot open notification event"};
             return channel;
         }
         auto error = GetLastError();
@@ -60,7 +76,12 @@ Result<Control> Control::connect(const std::wstring& endpoint, std::chrono::mill
     } while (std::chrono::steady_clock::now() < deadline);
     return Failure{ErrorCode::timeout, "Bridge connection timed out"};
 }
-Status Control::accept(std::chrono::milliseconds timeout)
+bool Control::clientIs(DWORD pid) const
+{
+    ULONG clientPid = 0;
+    return GetNamedPipeClientProcessId(pipe.get(), &clientPid) && clientPid == pid;
+}
+Status Control::accept(std::chrono::milliseconds timeout, HANDLE host, HANDLE shutdown)
 {
     if (*cancelled) return Failure{ErrorCode::disconnected, "Helper launch cancelled"};
     Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -71,11 +92,16 @@ Status Control::accept(std::chrono::milliseconds timeout)
     if (error == ERROR_PIPE_CONNECTED) return std::monostate{};
     if (error != ERROR_IO_PENDING) return Failure{ErrorCode::io, "Bridge accept failed"};
     if (*cancelled) CancelIoEx(pipe.get(), &operation);
-    if (!waitForIo(event.get(), std::chrono::steady_clock::now() + timeout))
+    // Only the broker has a parent/last-owner wait. Session pipes also dispatch sent HWND messages.
+    HANDLE handles[] {event.get(), host, shutdown};
+    const auto result = host ? WaitForMultipleObjects(3, handles, FALSE, static_cast<DWORD>(timeout.count()))
+                             : waitForIo(event.get(), std::chrono::steady_clock::now() + timeout) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+    if (result != WAIT_OBJECT_0)
     {
         CancelIoEx(pipe.get(), &operation);
         DWORD ignored;
         GetOverlappedResult(pipe.get(), &operation, &ignored, TRUE);
+        if (result != WAIT_TIMEOUT) return Failure{ErrorCode::disconnected, "Bridge owner exited"};
         return Failure{ErrorCode::timeout, "Helper did not connect"};
     }
     DWORD ignored;
@@ -110,6 +136,8 @@ Status Control::transfer(std::span<std::byte> bytes, bool writing, std::chrono::
             }
             if (!GetOverlappedResult(pipe.get(), &operation, &transferred, FALSE))
                 return Failure{ErrorCode::disconnected, "Helper IO failed"};
+            // The first wake can arrive before a pending write is visible to PeekNamedPipe.
+            if (writing && notifyHelper) SetEvent(wake.get());
         }
         if (transferred == 0) return Failure{ErrorCode::disconnected, "Helper pipe closed"};
         bytes = bytes.subspan(transferred);

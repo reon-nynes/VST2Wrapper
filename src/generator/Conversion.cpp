@@ -214,7 +214,9 @@ Status generateConversion(const ConversionRequest& request, const RuntimeAssets&
             inspected = std::get<InspectionResult>(std::move(result));
         }
         if (!update(0.4, "Embedding source DLL and matched runtime")) throw std::runtime_error("Conversion cancelled");
-        const auto& info = inspected->manifest;
+        auto& info = inspected->manifest;
+        info.shareBridge = request.shareBridge;
+        info.shareArchitecture = request.shareArchitecture;
         auto wrapper = info.kind == PluginKind::instrument ? assets.instrumentTemplate : assets.effectTemplate;
         auto status = writePackage({info, wrapper, assets.helper(info.architecture), request.source, request.supportDirectory}, request.output,
             [&] { return !update(0.9, "Committing single-file VST3"); });

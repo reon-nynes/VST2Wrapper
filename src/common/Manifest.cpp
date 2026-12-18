@@ -53,6 +53,7 @@ Result<Architecture> inspectPeArchitecture(const std::filesystem::path& path)
 
 Bytes encodeManifest(const Manifest& manifest)
 {
+    if (manifest.shareBridge && manifest.shareArchitecture) throw std::runtime_error("Conflicting bridge modes");
     Writer writer;
     writer.number<uint32_t>(0x314d594e);
     writer.number(manifest.schemaVersion);
@@ -102,6 +103,8 @@ Bytes encodeManifest(const Manifest& manifest)
         writer.number(static_cast<uint32_t>(manifest.programs.names.size()));
         for (const auto& name : manifest.programs.names) writer.text(name);
     }
+    if (manifest.schemaVersion >= 3) writer.boolean(manifest.shareBridge);
+    if (manifest.schemaVersion >= 4) writer.boolean(manifest.shareArchitecture);
     return std::move(writer.bytes);
 }
 
@@ -113,7 +116,7 @@ Result<Manifest> decodeManifest(std::span<const std::byte> data)
         if (reader.number<uint32_t>() != 0x314d594e) throw std::runtime_error("Invalid manifest signature");
         Manifest manifest;
         manifest.schemaVersion = reader.number<uint32_t>();
-        if (manifest.schemaVersion != 1 && manifest.schemaVersion != 2) throw std::runtime_error("Unsupported manifest version");
+        if (manifest.schemaVersion < 1 || manifest.schemaVersion > 4) throw std::runtime_error("Unsupported manifest version");
         manifest.conversionId = reader.array<16>();
         manifest.processorId = reader.array<16>();
         manifest.controllerId = reader.array<16>();
@@ -176,6 +179,9 @@ Result<Manifest> decodeManifest(std::span<const std::byte> data)
             manifest.programs.names.clear();
             for (uint32_t i = 0; i < count; ++i) manifest.programs.names.push_back(reader.text());
         }
+        if (manifest.schemaVersion >= 3) manifest.shareBridge = reader.boolean();
+        if (manifest.schemaVersion >= 4) manifest.shareArchitecture = reader.boolean();
+        if (manifest.shareBridge && manifest.shareArchitecture) throw std::runtime_error("Conflicting bridge modes");
         reader.finish();
         return manifest;
     }

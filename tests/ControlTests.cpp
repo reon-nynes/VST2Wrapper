@@ -1,4 +1,5 @@
 #include "common/Codec.h"
+#include "common/Native.h"
 #include "bridge/BridgeClient.h"
 #include "Test.h"
 #include <windows.h>
@@ -58,7 +59,8 @@ TEST("Control.StartupCallback")
     BridgeClient client;
     require(client.start(fixtureBinding(source, Architecture::x64), assets("x64", "NyteraBridge.exe"), source));
     CHECK(require(decodeManifest(require(client.request(ControlCommand::inspect)))).parameters.size() == 1);
-    // A host timer polls on the message thread, even with the editor closed.
+    CHECK(!client.hasPendingUpdates(true));
+    // Explicit control requests should still wake a helper with its editor closed.
     auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < 64; ++i) require(client.takeNotifications());
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(100));
@@ -74,6 +76,79 @@ TEST("Control.ParallelInstances")
     CHECK(a.endpoint() != b.endpoint());
     a.stop();
     CHECK(require(decodeManifest(require(b.request(ControlCommand::inspect)))).sourceUniqueId == 0x4e795431);
+}
+TEST("Control.SharedInstances")
+{
+    for (bool architecture : {false, true})
+    for (auto arch : {Architecture::x86, Architecture::x64})
+    {
+        auto folder = arch == Architecture::x86 ? "x86" : "x64";
+        auto source = assets(folder, "NyteraFixture.dll");
+        auto helper = assets(folder, "NyteraBridge.exe");
+        auto manifest = fixtureBinding(source, arch);
+        manifest.shareBridge = !architecture;
+        manifest.shareArchitecture = architecture;
+        BridgeClient a, b;
+        require(a.start(manifest, helper, source));
+        require(b.start(manifest, helper, source));
+        CHECK(a.processId() == b.processId() && a.endpoint() != b.endpoint());
+        BridgeClient other;
+        if (architecture)
+        {
+            auto opposite = arch == Architecture::x86 ? "x64" : "x86";
+            auto dll = assets(opposite, "NyteraFixture.dll");
+            auto binding = fixtureBinding(dll, arch == Architecture::x86 ? Architecture::x64 : Architecture::x86);
+            binding.shareArchitecture = true;
+            require(other.start(binding, assets(opposite, "NyteraBridge.exe"), dll));
+            CHECK(other.processId() != a.processId());
+            require(other.prepare({48000, 64, 2, 2, false}));
+        }
+        Handle process(OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, a.processId()));
+        CHECK(process.valid());
+        require(a.prepare({48000, 64, 2, 2, false}));
+        require(b.prepare({48000, 64, 2, 2, false}));
+        a.enqueueParameter({0, 0, 0.25f, 1});
+        b.enqueueParameter({0, 0, 0.75f, 1});
+        auto render = [](BridgeClient& client, float gain)
+        {
+            std::array<float, 64> input, left, right;
+            input.fill(1);
+            std::array<const float*, 2> inputs {input.data(), input.data()};
+            std::array<float*, 2> outputs {left.data(), right.data()};
+            left.fill(1); right.fill(1);
+            auto result = client.process(AudioBlockView{inputs, outputs, 64}, {}, {});
+            CHECK(result == (gain ? ProcessResult::rendered : ProcessResult::failed));
+            for (int i = 0; i < 64; ++i) CHECK(left[i] == gain && right[i] == gain);
+        };
+        render(a, 0.25f);
+        render(b, 0.75f);
+        auto first = require(a.captureState()), second = require(b.captureState());
+        CHECK(first.parameters[0] == 0.25f && second.parameters[0] == 0.75f);
+        CHECK(TerminateProcess(process.get(), 1));
+        CHECK(WaitForSingleObject(process.get(), 3000) == WAIT_OBJECT_0);
+        // The audio path must notice the exit before any message-thread callback.
+        auto start = std::chrono::steady_clock::now();
+        render(a, 0);
+        render(b, 0);
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200));
+        CHECK(a.status().phase == BridgePhase::failed && b.status().phase == BridgePhase::failed);
+        CHECK(a.takeRetry(true) && b.takeRetry(false) && !b.takeRetry(false));
+        if (architecture)
+        {
+            CHECK(!other.takeRetry(false));
+            render(other, 0.5f);
+        }
+        require(a.retry());
+        require(b.retry());
+        CHECK(a.processId() == b.processId());
+        render(a, 0.25f);
+        render(b, 0.75f);
+        process.reset(OpenProcess(SYNCHRONIZE, FALSE, b.processId()));
+        a.stop();
+        render(b, 0.75f);
+        b.stop();
+        CHECK(WaitForSingleObject(process.get(), 3000) == WAIT_OBJECT_0);
+    }
 }
 TEST("Control.EditorTracking")
 {

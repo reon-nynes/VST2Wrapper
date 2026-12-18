@@ -35,6 +35,7 @@ public:
         cell->sequence.store(position + 1, std::memory_order_release);
         return true;
     }
+    bool empty() const noexcept { return read.load() == write.load(); }
     bool pop(T& value) noexcept
     {
         auto position = read.load(std::memory_order_relaxed);

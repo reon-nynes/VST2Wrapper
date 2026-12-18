@@ -7,7 +7,8 @@
 
 namespace nytera
 {
-constexpr uint32_t audioSlotCount = 8;
+// Synchronous rendering needs one block and room for a previous generation finishing after reset.
+constexpr uint32_t audioSlotCount = 2;
 constexpr uint32_t midiCapacity = 4096;
 constexpr uint32_t midiByteCapacity = 1024 * 1024;
 
@@ -97,6 +98,7 @@ public:
     ProcessResult process(DoubleAudioBlockView, EventBlockView, const TransportSnapshot&) noexcept;
     void reset() noexcept;
     void setStopEvent(HANDLE event) noexcept { stopEvent = event; }
+    void setWorker(Handle handle) noexcept { worker = std::move(handle); }
     uint32_t latency() const noexcept { return 0; }
     const std::wstring& name() const { return memory->name; }
     SharedAudio& shared() { return *memory; }
@@ -111,6 +113,7 @@ private:
     void reap() noexcept;
     std::unique_ptr<SharedAudio> memory;
     HANDLE stopEvent = nullptr;
+    Handle worker;
     std::vector<float> precisionInput, precisionOutput;
     std::unique_ptr<SharedMidi> midiScratch;
     std::unique_ptr<SharedParameters> parameterScratch;

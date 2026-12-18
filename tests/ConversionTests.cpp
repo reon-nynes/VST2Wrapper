@@ -33,8 +33,12 @@ TEST("Conversion.MetadataMatchesOutput")
 {
     auto assets = conversionAssets(); auto source = conversionSource();
     auto inspected = require(inspectSource(source, assets)); auto output = conversionOutput();
-    require(generateConversion({source, {}, output, inspected}, assets));
+    require(generateConversion({source, {}, output, inspected, true}, assets));
     auto manifest = require(readPackageManifest(output));
+    CHECK(manifest.shareBridge && !manifest.shareArchitecture);
+    require(generateConversion({source, {}, output, inspected, false, true}, assets));
+    manifest = require(readPackageManifest(output));
+    CHECK(!manifest.shareBridge && manifest.shareArchitecture);
     CHECK(manifest.processorId == inspected.manifest.processorId && manifest.parameters == inspected.manifest.parameters);
     CHECK(manifest.payloads.size() == 2);
     FactoryModule factory(output);
@@ -48,7 +52,8 @@ TEST("Conversion.NoCompiler")
     struct RestorePath { std::wstring path; ~RestorePath() { SetEnvironmentVariableW(L"PATH", path.c_str()); } } restore {std::wstring(original, length)};
     CHECK(SetEnvironmentVariableW(L"PATH", L"C:\\Windows\\System32"));
     require(generateConversion({conversionSource("x86"), {}, conversionOutput(), {}}, conversionAssets()));
-    CHECK(require(readPackageManifest(conversionOutput())).architecture == Architecture::x86);
+    auto manifest = require(readPackageManifest(conversionOutput()));
+    CHECK(manifest.architecture == Architecture::x86 && !manifest.shareBridge && !manifest.shareArchitecture);
 }
 TEST("Conversion.ConfiguredAssets")
 {

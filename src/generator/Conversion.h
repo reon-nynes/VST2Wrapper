@@ -21,6 +21,8 @@ struct ConversionRequest
 {
     std::filesystem::path source, supportDirectory, output;
     std::optional<InspectionResult> inspected;
+    bool shareBridge = false;
+    bool shareArchitecture = false;
 };
 using ProgressCallback = std::function<bool(double, const std::string&)>;
 using CancelCallback = std::function<bool()>;

@@ -12,12 +12,138 @@ namespace nytera
 {
 struct BridgeClient::Impl
 {
-    struct Session
+    static Id128 newId()
     {
-        std::timed_mutex mutex;
+        Id128 id;
+        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(id.data()), static_cast<ULONG>(id.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+            throw std::runtime_error("Cannot generate instance ID");
+        return id;
+    }
+    struct Channel
+    {
         std::unique_ptr<Control> control;
-        Handle process, job;
         uint32_t sequence = 0;
+        std::string token;
+        explicit Channel(const Id128& id, DWORD brokerPid = 0) : token(hex(id))
+        {
+            auto endpoint = utf8Path(controlEndpoint(token)).wstring();
+            auto server = brokerPid ? Control::connect(endpoint, std::chrono::seconds(5), brokerPid) : Control::server(endpoint);
+            if (auto* failure = std::get_if<Failure>(&server)) throw std::runtime_error(failure->message);
+            control = std::make_unique<Control>(std::get<Control>(std::move(server)));
+        }
+    };
+    // Each generated VST3 has its own static storage. Share only plain data between
+    // modules in this host. Track the owners of each broker generation under the group mutex.
+    struct Group
+    {
+        struct Registry
+        {
+            DWORD pid, users;
+            FILETIME created;
+            Id128 token;
+            LONG manual, attempt;
+        };
+        std::wstring name;
+        Handle mapping, mutex, retryEvent;
+        Registry* registry = nullptr;
+        LONG seen = 0;
+        Group(const Manifest& manifest, const std::filesystem::path& helper, const std::filesystem::path& source)
+        {
+            auto entry = std::find_if(manifest.payloads.begin(), manifest.payloads.end(), [](const auto& p) { return p.resourceId == 102; });
+            auto hash = entry == manifest.payloads.end() ? sha256(readFile(helper)) : entry->hash;
+            name = L"Local\\Nytera-" + std::to_wstring(GetCurrentProcessId()) + L"-" + utf8Path(hex(hash)).wstring();
+            if (manifest.shareBridge)
+                name += L"-" + utf8Path(hex(sha256(std::as_bytes(std::span(source.native()))))).wstring();
+            mutex.reset(CreateMutexW(nullptr, FALSE, (name + L"-lock").c_str()));
+            mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Registry), name.c_str()));
+            if (!mutex.valid() || !mapping.valid()) throw std::runtime_error("Cannot create shared bridge registry");
+            registry = static_cast<Registry*>(MapViewOfFile(mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Registry)));
+            if (!registry) throw std::runtime_error("Cannot map shared bridge registry");
+            listen(InterlockedCompareExchange(&registry->manual, 0, 0));
+        }
+        ~Group() { UnmapViewOfFile(registry); }
+        void listen(LONG generation)
+        {
+            seen = generation;
+            retryEvent.reset(CreateEventW(nullptr, TRUE, FALSE, (name + L"-retry-" + std::to_wstring(seen)).c_str()));
+        }
+        bool takeRetry(bool clicked)
+        {
+            if (clicked && InterlockedCompareExchange(&registry->manual, seen + 1, seen) == seen)
+                SetEvent(retryEvent.get());
+            auto generation = InterlockedCompareExchange(&registry->manual, 0, 0);
+            if (generation == seen) return false;
+            listen(generation);
+            return true;
+        }
+    };
+    std::shared_ptr<Group> group;
+    struct Helper
+    {
+        Handle process, job, shutdown;
+        std::shared_ptr<Group> lease;
+        Id128 generation {};
+        DWORD pid = 0;
+        bool shared = false;
+        ~Helper()
+        {
+            if (shared)
+            {
+                if (!lease) return;
+                auto result = WaitForSingleObject(lease->mutex.get(), INFINITE);
+                if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) return;
+                auto& slot = *lease->registry;
+                if (slot.token == generation && --slot.users == 0)
+                {
+                    slot.pid = 0;
+                    SetEvent(shutdown.get());
+                }
+                ReleaseMutex(lease->mutex.get());
+                return;
+            }
+            if (job.valid()) TerminateJobObject(job.get(), 0);
+            if (process.valid()) WaitForSingleObject(process.get(), 300);
+        }
+        FILETIME creationTime() const
+        {
+            FILETIME created, exited, kernel, user;
+            if (!GetProcessTimes(process.get(), &created, &exited, &kernel, &user))
+                throw std::runtime_error("Cannot verify bridge creation time");
+            return created;
+        }
+        void launch(const std::filesystem::path& helper, const std::string& token, bool architecture = false)
+        {
+            auto name = L"Local\\Nytera-Job-" + utf8Path(token).wstring();
+            job.reset(CreateJobObjectW(nullptr, shared ? name.c_str() : nullptr));
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!job.valid() || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+                throw std::runtime_error("Cannot create helper job");
+            std::wstring command = quoteArgument(helper.wstring()) + (architecture ? L" --architecture " : shared ? L" --broker " : L" --serve ")
+                + quoteArgument(utf8Path(controlEndpoint(token)).wstring()) + L" " + utf8Path(token).wstring();
+            if (shared) command += L" " + std::to_wstring(GetCurrentProcessId());
+            STARTUPINFOW startup {sizeof(STARTUPINFOW)};
+            PROCESS_INFORMATION information {};
+            if (!CreateProcessW(helper.c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &information))
+                throw std::runtime_error("Cannot launch helper " + std::to_string(GetLastError()));
+            process.reset(information.hProcess);
+            Handle thread(information.hThread);
+            pid = information.dwProcessId;
+            if (!AssignProcessToJobObject(job.get(), process.get()))
+            {
+                TerminateProcess(process.get(), 1);
+                throw std::runtime_error("Cannot attach helper job");
+            }
+            if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) throw std::runtime_error("Cannot start helper");
+        }
+    };
+    struct Session : Channel
+    {
+        using Channel::Channel;
+        std::timed_mutex mutex;
+        std::shared_ptr<Helper> helper;
+        Handle worker;
     };
     std::atomic<std::shared_ptr<Session>> session;
     std::recursive_mutex lifecycle;
@@ -40,6 +166,7 @@ struct BridgeClient::Impl
         SetEvent(stopEvent.get());
         { std::lock_guard lock(diagnosticMutex); diagnostic = failure.message; }
         current->control->cancel();
+        SetEvent(updateEvent.get());
     }
     std::atomic<uint32_t> pid {0};
     std::atomic<uint32_t> editorWidth {480}, editorHeight {320};
@@ -49,6 +176,7 @@ struct BridgeClient::Impl
     std::atomic<bool> ready {false}, maintenance {false};
     std::atomic<uint32_t> activeCallbacks {0};
     Handle stopEvent {CreateEventW(nullptr, TRUE, TRUE, nullptr)};
+    Handle updateEvent {CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::atomic<uint64_t> skippedSamples {0};
     std::timed_mutex stateOperations;
     std::mutex snapshots;
@@ -99,7 +227,8 @@ struct BridgeClient::Impl
         auto result = audio->process(block, events, transport);
         if (result == ProcessResult::underrun) ++consecutiveUnderruns;
         else consecutiveUnderruns = 0;
-        if (result == ProcessResult::failed || consecutiveUnderruns >= 8) renderFailed = true;
+        if ((result == ProcessResult::failed || consecutiveUnderruns >= 8) && !renderFailed.exchange(true))
+            SetEvent(updateEvent.get());
         return result;
     }
     std::unique_ptr<AudioTransport> audio;
@@ -130,7 +259,7 @@ struct BridgeClient::Impl
         if (parameterOverflow.load() && audio) InterlockedExchange(&audio->shared().header().error, 1);
     }
     std::string pipeName;
-    Result<Bytes> exchange(const std::shared_ptr<Session>& current, ControlCommand command, std::span<const std::byte> payload, std::chrono::milliseconds timeout)
+    static Result<Bytes> exchange(const std::shared_ptr<Channel>& current, ControlCommand command, std::span<const std::byte> payload, std::chrono::milliseconds timeout)
     {
         if (!current) return Failure{ErrorCode::disconnected, "Helper is unavailable"};
         Deadline deadline(timeout);
@@ -149,6 +278,73 @@ struct BridgeClient::Impl
         }
         return std::move(reply.payload);
     }
+    void acquire(Helper& owner, const Manifest& manifest, const std::filesystem::path& helper,
+                 const std::filesystem::path& source, Deadline& deadline, unsigned attempt)
+    {
+        if (!group) group = std::make_shared<Group>(manifest, helper, source);
+        auto result = WaitForSingleObject(group->mutex.get(), static_cast<DWORD>(deadline.remaining().count()));
+        if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) throw std::runtime_error("Shared helper is busy");
+        struct Unlock { HANDLE mutex; ~Unlock() { ReleaseMutex(mutex); } } unlock {group->mutex.get()};
+        auto& slot = *group->registry;
+        owner.shared = true;
+        if (slot.pid)
+        {
+            // A sandbox can acknowledge AssignProcessToJobObject without assigning the process.
+            // Check process identity here, then authenticate both pipe endpoints and the worker.
+            owner.process.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, slot.pid));
+            if (!owner.process.valid() && GetLastError() != ERROR_INVALID_PARAMETER)
+                throw std::runtime_error("Cannot verify the current shared bridge");
+            if (owner.process.valid() && WaitForSingleObject(owner.process.get(), 0) == WAIT_TIMEOUT)
+            {
+                auto created = owner.creationTime();
+                if (CompareFileTime(&created, &slot.created) == 0)
+                {
+                    owner.pid = slot.pid;
+                    owner.job.reset(OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, (L"Local\\Nytera-Job-" + utf8Path(hex(slot.token)).wstring()).c_str()));
+                }
+            }
+        }
+        if (!owner.pid)
+        {
+            // One launch per automatic attempt, even if a DLL kills the broker during load.
+            if (attempt && static_cast<LONG>(attempt) <= InterlockedCompareExchange(&slot.attempt, 0, 0))
+                throw std::runtime_error("Shared bridge exited during recovery");
+            InterlockedExchange(&slot.attempt, static_cast<LONG>(attempt));
+            slot.pid = slot.users = 0;
+            slot.token = newId();
+        }
+        owner.generation = slot.token;
+        auto token = hex(slot.token);
+        owner.shutdown.reset(CreateEventW(nullptr, TRUE, FALSE, brokerStopName(token).c_str()));
+        if (!owner.shutdown.valid()) throw std::runtime_error("Cannot create bridge shutdown event");
+        owner.lease = group;
+        ++slot.users;
+        if (!owner.pid)
+        {
+            owner.launch(helper, token, manifest.shareArchitecture);
+            slot.created = owner.creationTime();
+            slot.pid = owner.pid;
+        }
+    }
+    void attach(Session& target, const Id128& id, const Manifest& manifest, const std::filesystem::path& helper,
+                const std::filesystem::path& source, Deadline& deadline, unsigned attempt)
+    {
+        target.helper = std::make_shared<Helper>();
+        auto& owner = *target.helper;
+        acquire(owner, manifest, helper, source, deadline, attempt);
+        auto broker = std::make_shared<Channel>(owner.generation, owner.pid);
+        Writer writer;
+        writer.text(broker->token);
+        writer.raw(id);
+        auto reply = exchange(broker, ControlCommand::attach, writer.bytes, deadline.remaining());
+        if (auto* failure = std::get_if<Failure>(&reply)) throw std::runtime_error(failure->message);
+        Reader reader(std::get<Bytes>(reply));
+        auto threadId = reader.number<DWORD>();
+        reader.finish();
+        target.worker.reset(OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId));
+        if (!target.worker.valid() || GetProcessIdOfThread(target.worker.get()) != owner.pid)
+            throw std::runtime_error("Cannot monitor shared helper instance");
+    }
 };
 BridgeClient::BridgeClient() : impl(std::make_unique<Impl>()) { impl->parameterScratch.reserve(8192); }
 BridgeClient::~BridgeClient() { stop(); }
@@ -159,7 +355,7 @@ BridgeStatus BridgeClient::status() const noexcept
         auto current = impl->session.load();
         if (current && impl->phase == BridgePhase::ready)
         {
-            if (WaitForSingleObject(current->process.get(), 0) == WAIT_OBJECT_0)
+            if (WaitForSingleObject(current->worker.valid() ? current->worker.get() : current->helper->process.get(), 0) == WAIT_OBJECT_0)
                 impl->fail({ErrorCode::disconnected, "Source helper exited. Retry to restore the saved instance."}, current);
             else if (impl->renderFailed.exchange(false))
                 impl->fail({ErrorCode::plugin, "Source processing failed or repeatedly missed its deadline. Retry the instance."}, current);
@@ -172,21 +368,30 @@ BridgeStatus BridgeClient::status() const noexcept
 Status BridgeClient::retry()
 {
     std::lock_guard lifecycle(impl->lifecycle);
+    auto result = retry(impl->preparedConfig, 0);
+    if (std::holds_alternative<Failure>(result)) return result;
+    if (impl->editorParent && IsWindow(reinterpret_cast<HWND>(impl->editorParent))) return openEditor(impl->editorParent, impl->editorScale);
+    return result;
+}
+Status BridgeClient::retry(const std::optional<ProcessConfig>& config, unsigned attempt)
+{
+    std::lock_guard lifecycle(impl->lifecycle);
     std::optional<Manifest> binding;
     { std::lock_guard lock(impl->snapshots); binding = impl->binding; }
     if (!binding) return Failure{ErrorCode::identity, "This instance has no bound source"};
     auto saved = lastState();
-    auto config = impl->preparedConfig;
-    auto parent = impl->editorParent; auto scale = impl->editorScale;
     stop();
     if (saved) { auto restored = restoreState(*saved); if (auto* failure = std::get_if<Failure>(&restored)) return *failure; }
-    auto started = start(*binding, impl->helperPath, impl->sourcePath);
+    auto started = startSession(*binding, impl->helperPath, impl->sourcePath, {}, attempt);
     if (auto* failure = std::get_if<Failure>(&started)) return *failure;
     if (config) { auto prepared = prepare(*config); if (auto* failure = std::get_if<Failure>(&prepared)) return *failure; }
-    if (parent && IsWindow(reinterpret_cast<HWND>(parent))) return openEditor(parent, scale);
     return std::monostate{};
 }
 Status BridgeClient::start(const Manifest& manifest, const std::filesystem::path& helper, const std::filesystem::path& source, std::function<bool()> cancelled)
+{
+    return startSession(manifest, helper, source, std::move(cancelled), 0);
+}
+Status BridgeClient::startSession(const Manifest& manifest, const std::filesystem::path& helper, const std::filesystem::path& source, std::function<bool()> cancelled, unsigned attempt)
 {
     std::lock_guard lifecycle(impl->lifecycle);
     {
@@ -205,8 +410,7 @@ Status BridgeClient::start(const Manifest& manifest, const std::filesystem::path
     Deadline deadline(std::chrono::seconds(60));
     std::unique_lock stateOperation(impl->stateOperations, std::defer_lock);
     if (!stateOperation.try_lock_for(deadline.remaining())) return Failure{ErrorCode::timeout, "Previous source operation did not stop"};
-    auto current = std::make_shared<Impl::Session>();
-    std::unique_lock lock(current->mutex);
+    std::shared_ptr<Impl::Session> current;
     impl->phase = BridgePhase::starting;
     impl->helperPath = helper; impl->sourcePath = source;
     impl->renderFailed = false; impl->parameterOverflow = false;
@@ -222,49 +426,34 @@ Status BridgeClient::start(const Manifest& manifest, const std::filesystem::path
         impl->pipelineLatency = 0;
         impl->tail = manifest.tailSeconds;
         impl->parameterCount = static_cast<uint32_t>(manifest.parameters.size());
-        Id128 random;
-        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(random.data()), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-            throw std::runtime_error("Cannot generate instance ID");
-        auto token = hex(random);
-        impl->pipeName = "\\\\.\\pipe\\Nytera-" + token;
-        auto server = Control::server(utf8Path(impl->pipeName).wstring());
-        if (auto* failure = std::get_if<Failure>(&server)) throw std::runtime_error(failure->message);
-        current->control = std::make_unique<Control>(std::get<Control>(std::move(server)));
-        current->job.reset(CreateJobObjectW(nullptr, nullptr));
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits {};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!current->job.valid() || !SetInformationJobObject(current->job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
-            throw std::runtime_error("Cannot create helper job");
-        std::wstring command = quoteArgument(std::filesystem::absolute(helper).wstring()) + L" --serve "
-            + quoteArgument(utf8Path(impl->pipeName).wstring()) + L" " + utf8Path(token).wstring();
-        STARTUPINFOW startup {sizeof(STARTUPINFOW)};
-        PROCESS_INFORMATION information {};
-        if (!CreateProcessW(std::filesystem::absolute(helper).c_str(), command.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &information))
-            throw std::runtime_error("Cannot launch helper " + std::to_string(GetLastError()));
-        current->process.reset(information.hProcess);
-        Handle thread(information.hThread);
-        impl->pid = information.dwProcessId;
-        if (!AssignProcessToJobObject(current->job.get(), current->process.get()))
+        auto id = Impl::newId();
+        current = std::make_shared<Impl::Session>(id);
+        std::unique_lock lock(current->mutex);
+        impl->pipeName = controlEndpoint(current->token);
+        auto executable = std::filesystem::absolute(helper);
+        auto dll = std::filesystem::absolute(source);
+        if (manifest.shareBridge || manifest.shareArchitecture) impl->attach(*current, id, manifest, executable, dll, deadline, attempt);
+        else
         {
-            TerminateProcess(current->process.get(), 1);
-            throw std::runtime_error("Cannot attach helper job");
+            current->helper = std::make_shared<Impl::Helper>();
+            current->helper->launch(executable, current->token);
         }
         impl->session = current;
+        impl->pid = current->helper->pid;
         if (epoch != impl->stopEpoch.load() || (cancelled && cancelled())) throw std::runtime_error("Helper startup cancelled");
-        ResumeThread(thread.get());
         auto connected = current->control->accept(deadline.remaining());
         if (auto* failure = std::get_if<Failure>(&connected)) throw std::runtime_error(failure->message);
+        if (!current->control->clientIs(current->helper->pid)) throw std::runtime_error("Unexpected bridge process");
         Writer handshake;
-        handshake.text(token);
-        handshake.text(pathUtf8(std::filesystem::absolute(source)));
+        handshake.text(current->token);
+        handshake.text(pathUtf8(dll));
         auto binding = encodeManifest(manifest);
         handshake.number(static_cast<uint32_t>(binding.size()));
         handshake.raw(binding);
         auto response = impl->exchange(current, ControlCommand::hello, handshake.bytes, deadline.remaining());
         if (auto* failure = std::get_if<Failure>(&response)) throw std::runtime_error(failure->message);
         lock.unlock();
-        for (int attempt = 0; attempt < 8; ++attempt)
+        for (int pass = 0; pass < 8; ++pass)
         {
             std::optional<StateEnvelope> pending;
             uint64_t barrier = 0;
@@ -274,7 +463,7 @@ Status BridgeClient::start(const Manifest& manifest, const std::filesystem::path
                 if (!pending)
                 {
                     if (impl->session.load() != current) throw std::runtime_error("Helper startup cancelled");
-                    impl->ready = true; impl->phase = BridgePhase::ready; return std::monostate{};
+                    impl->ready = true; impl->phase = BridgePhase::ready; wake(); return std::monostate{};
                 }
             }
             auto restored = applyState(*pending, barrier, deadline.remaining());
@@ -295,7 +484,7 @@ Status BridgeClient::start(const Manifest& manifest, const std::filesystem::path
             impl->phase = BridgePhase::failed;
             std::lock_guard diagnosticLock(impl->diagnosticMutex); impl->diagnostic = failure.message;
         }
-        if (current->job.valid()) TerminateJobObject(current->job.get(), 1);
+        impl->session = nullptr;
         impl->pid = 0;
         return failure;
     }
@@ -330,17 +519,56 @@ void BridgeClient::stop() noexcept
     try
     {
         auto current = impl->session.exchange(nullptr);
+        wake();
         if (!current) return;
         std::unique_lock lock(current->mutex, std::defer_lock);
         if (lock.try_lock_for(std::chrono::milliseconds(5)))
             impl->exchange(current, ControlCommand::shutdown, {}, std::chrono::milliseconds(100));
         current->control->cancel();
-        if (current->job.valid()) TerminateJobObject(current->job.get(), 0);
-        if (current->process.valid()) WaitForSingleObject(current->process.get(), 300);
     }
     catch (...) {}
 }
 
+void BridgeClient::wake() noexcept { SetEvent(impl->updateEvent.get()); }
+void BridgeClient::waitForUpdate(std::chrono::milliseconds timeout, bool awaitingDelivery)
+{
+    if (awaitingDelivery)
+    {
+        WaitForSingleObject(impl->updateEvent.get(), INFINITE);
+        return;
+    }
+    auto current = impl->session.load();
+    HANDLE handles[4] {impl->updateEvent.get()};
+    DWORD count = 1;
+    if (current && impl->phase == BridgePhase::ready)
+    {
+        handles[count++] = current->worker.valid() ? current->worker.get() : current->helper->process.get();
+        handles[count++] = current->control->notificationEvent();
+    }
+    if ((impl->phase == BridgePhase::ready || impl->phase == BridgePhase::failed) && impl->group && impl->group->retryEvent.valid())
+        handles[count++] = impl->group->retryEvent.get();
+    WaitForMultipleObjects(count, handles, FALSE, timeout == std::chrono::milliseconds::max() ? INFINITE : static_cast<DWORD>(timeout.count()));
+}
+bool BridgeClient::takeRetry(bool clicked)
+{
+    return impl->group ? impl->group->takeRetry(clicked) : clicked;
+}
+void BridgeClient::resetRetries()
+{
+    if (impl->group) InterlockedExchange(&impl->group->registry->attempt, 0);
+}
+bool BridgeClient::hasPendingUpdates(bool includeParameters) const noexcept
+{
+    auto current = impl->session.load();
+    return current && ((includeParameters && !impl->parameterQueue->empty())
+        || WaitForSingleObject(current->control->notificationEvent(), 0) == WAIT_OBJECT_0);
+}
+uint64_t BridgeClient::parameterSequence() const noexcept { return impl->parameterSequence.load(); }
+bool BridgeClient::isCurrent(const HostNotification& event) const noexcept
+{
+    return event.opcode != 0 || event.index < 0 || static_cast<uint32_t>(event.index) >= impl->parameterCount
+        || (event.value >= 0 && static_cast<uint64_t>(event.value) >= impl->hostParameters[event.index].sequence.load());
+}
 Result<std::vector<HostNotification>> BridgeClient::takeNotifications()
 {
     try
@@ -353,8 +581,7 @@ Result<std::vector<HostNotification>> BridgeClient::takeNotifications()
         for (uint32_t i = 0; i < count; ++i)
         {
             HostNotification event {reader.number<uint32_t>(), reader.number<int32_t>(), reader.number<int64_t>(), reader.real32()};
-            if (event.opcode == 0 && event.index >= 0 && static_cast<uint32_t>(event.index) < impl->parameterCount
-                && (event.value < 0 || static_cast<uint64_t>(event.value) < impl->hostParameters[event.index].sequence.load())) continue;
+            if (!isCurrent(event)) continue;
             if (event.opcode == 15 && event.index > 0 && event.value > 0)
             { impl->editorWidth = static_cast<uint32_t>(event.index); impl->editorHeight = static_cast<uint32_t>(event.value); }
             if (event.opcode == 13 && event.value >= 0 && event.value <= INT32_MAX)
@@ -409,12 +636,17 @@ Status BridgeClient::prepare(const ProcessConfig& requested)
     if (impl->audio)
         for (auto event : impl->audio->parameterCheckpoint())
             if (!impl->parameterQueue->push(event)) impl->parameterOverflow = true;
-    auto name = L"Local\\NyteraAudio-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(impl->pid.load())
-        + L"-" + std::to_wstring(++impl->audioGeneration);
+    auto name = L"Local\\" + utf8Path(impl->pipeName).filename().wstring() + L"-audio-" + std::to_wstring(++impl->audioGeneration);
     auto created = AudioTransport::create(name, config);
     if (auto* failure = std::get_if<Failure>(&created)) return *failure;
     auto audio = std::get<std::unique_ptr<AudioTransport>>(std::move(created));
     audio->setStopEvent(impl->stopEvent.get());
+    auto current = impl->session.load();
+    HANDLE worker = nullptr;
+    if (!current || !DuplicateHandle(GetCurrentProcess(), current->worker.valid() ? current->worker.get() : current->helper->process.get(),
+        GetCurrentProcess(), &worker, SYNCHRONIZE, FALSE, 0))
+        return Failure{ErrorCode::disconnected, "Cannot monitor audio worker"};
+    audio->setWorker(Handle(worker));
     Writer writer;
     writer.text(pathUtf8(name)); writer.floating(config.sampleRate);
     writer.number(config.maximumBlock); writer.number(config.inputs); writer.number(config.outputs); writer.boolean(config.offline);
@@ -458,6 +690,7 @@ void BridgeClient::enqueueParameter(const ParameterEvent& event) noexcept
         impl->hostParameters[ordered.index].sequence = ordered.sequence;
     }
     if (!impl->parameterQueue->push(ordered)) impl->parameterOverflow = true;
+    wake();
 }
 Result<ParameterDisplay> BridgeClient::parameterDisplay(uint32_t index)
 {
@@ -491,6 +724,7 @@ Result<std::vector<float>> BridgeClient::parameterValues()
 }
 Status BridgeClient::flushParameters()
 {
+    if (impl->parameterQueue->empty()) return std::monostate{};
     Writer writer;
     std::vector<ParameterEvent> pending;
     pending.reserve(8192);

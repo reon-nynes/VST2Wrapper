@@ -24,6 +24,14 @@ public:
     void stop() noexcept;
     BridgeStatus status() const noexcept;
     Status retry();
+    Status retry(const std::optional<ProcessConfig>&, unsigned attempt);
+    void wake() noexcept;
+    void waitForUpdate(std::chrono::milliseconds timeout, bool awaitingDelivery);
+    bool takeRetry(bool clicked);
+    void resetRetries();
+    bool hasPendingUpdates(bool includeParameters) const noexcept;
+    bool isCurrent(const HostNotification&) const noexcept;
+    uint64_t parameterSequence() const noexcept;
     Result<std::vector<HostNotification>> takeNotifications();
     uint32_t processId() const noexcept;
     std::string endpoint() const;
@@ -47,6 +55,7 @@ public:
     void resetProcessing() noexcept;
 private:
     struct Impl;
+    Status startSession(const Manifest&, const std::filesystem::path&, const std::filesystem::path&, std::function<bool()>, unsigned attempt);
     Status applyState(const StateEnvelope&, uint64_t sequenceBarrier, std::chrono::milliseconds timeout);
     std::unique_ptr<Impl> impl;
 };

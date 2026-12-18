@@ -33,7 +33,13 @@ void AudioWorker::run(std::stop_token token)
             if (InterlockedCompareExchange(&slot.state, 0, 0) == 1 && slot.generation == generation && slot.sequence < sequence)
             { selected = static_cast<int>(i); sequence = slot.sequence; }
         }
-        if (selected < 0) { WaitForSingleObject(memory->readyEvent(), 100); continue; }
+        if (selected < 0)
+        {
+            if (WaitForSingleObject(memory->readyEvent(), INFINITE) == WAIT_OBJECT_0) continue;
+            fail();
+            SetEvent(memory->doneEvent());
+            break;
+        }
         auto index = static_cast<uint32_t>(selected);
         auto& slot = memory->slot(index);
         if (InterlockedCompareExchange(&slot.state, 2, 1) != 1) continue;

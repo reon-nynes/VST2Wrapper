@@ -5,8 +5,10 @@ namespace nytera
 enum class ControlCommand : uint32_t
 {
     hello = 1, inspect, poll, shutdown, openEditor, closeEditor, prepare,
-    captureState, restoreState, connectAudio, parameter, display, fixture, releaseAudio, programs
+    captureState, restoreState, connectAudio, parameter, display, fixture, releaseAudio, programs, attach
 };
+inline std::string controlEndpoint(const std::string& token) { return "\\\\.\\pipe\\Nytera-" + token; }
+inline std::wstring brokerStopName(const std::string& token) { return L"Local\\Nytera-Stop-" + std::wstring(token.begin(), token.end()); }
 struct Frame
 {
     ControlCommand command = ControlCommand::hello;

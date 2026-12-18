@@ -26,8 +26,9 @@ private:
     void timerCallback() override;
     RuntimeAssets assets;
     std::optional<InspectionResult> inspected;
-    juce::Label heading, instruction, sourceLabel, supportLabel, outputLabel, status;
+    juce::Label heading, instruction, sourceLabel, supportLabel, outputLabel, bridgeLabel, status;
     juce::TextEditor sourcePath, supportPath, outputPath, report;
+    juce::ComboBox bridgeMode {"Bridge process"};
     juce::TextButton sourceBrowse {"Choose DLL"}, supportBrowse {"Support folder"}, outputBrowse {"Destination"};
     juce::TextButton inspectButton {"Inspect"}, previewButton {"Test original editor"}, generateButton {"Generate VST3"}, cancelButton {"Cancel"};
     double displayedProgress = 0;
