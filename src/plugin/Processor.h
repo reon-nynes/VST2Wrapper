@@ -2,10 +2,13 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "ModuleBinding.h"
 #include "bridge/BridgeClient.h"
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 namespace nytera
 {
-class Processor final : public juce::AudioProcessor, private juce::Timer, private juce::VST3ClientExtensions
+class Parameter;
+class Processor final : public juce::AudioProcessor, private juce::AsyncUpdater, private juce::VST3ClientExtensions
 {
 public:
     Processor();
@@ -33,7 +36,7 @@ public:
     void getStateInformation(juce::MemoryBlock&) override;
     void setStateInformation(const void*, int) override;
     Status ensureStarted();
-    Status retrySource();
+    void retrySource();
     BridgeClient& bridge() { return client; }
     juce::String diagnostic() const;
     void setPrefetch(bool value) { prefetch = value; }
@@ -43,7 +46,11 @@ private:
     static BusesProperties makeBuses();
     template<class Sample> void processBuffer(juce::AudioBuffer<Sample>&, juce::MidiBuffer&, bool bypass = false);
     TransportSnapshot transportSnapshot() const;
-    void timerCallback() override;
+    void handleAsyncUpdate() override;
+    void runUpdates(std::stop_token);
+    Status reload(unsigned attempt);
+    void finishRecovery();
+    void collectUpdates();
     Status startSource();
     void syncPrograms(const ProgramInfo&, bool mirror);
     void cacheState(const StateEnvelope&);
@@ -60,9 +67,19 @@ private:
     std::optional<ProcessConfig> lastConfig;
     juce::String runtimeDiagnostic;
     size_t displayCursor = 0;
+    uint64_t cleanDisplaySequence = UINT64_MAX;
     std::atomic<double> tailDuration {moduleBinding().tailSeconds};
     std::atomic<int> currentProgram {static_cast<int>(moduleBinding().programs.current)};
     juce::StringArray programNames;
     juce::SpinLock programNameLock;
+    std::vector<HostNotification> notifications;
+    std::optional<ProgramInfo> refreshedPrograms;
+    std::atomic<uint64_t> sourceRevision {0};
+    uint64_t notificationRevision = 0;
+    Parameter* displayRequest = nullptr;
+    std::atomic<bool> retryClicked {false}, uiPending {false};
+    bool recovered = false;
+    std::condition_variable_any updateWake;
+    std::jthread updateWorker;
 };
 }

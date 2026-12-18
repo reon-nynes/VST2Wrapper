@@ -31,54 +31,174 @@ Processor::Processor() : AudioProcessor(makeBuses())
     for (const auto& descriptor : moduleBinding().parameters) addParameter(new Parameter(descriptor, client));
     for (const auto& name : moduleBinding().programs.names) programNames.add(juce::String::fromUTF8(name.c_str()));
     setLatencySamples(static_cast<int>(moduleBinding().initialDelay));
-    startTimerHz(30);
+    updateWorker = std::jthread([this](std::stop_token stop) { runUpdates(stop); });
 }
 Processor::~Processor()
 {
-    stopTimer();
+    updateWorker.request_stop();
+    client.stop();
+    if (updateWorker.joinable()) updateWorker.join();
+    cancelPendingUpdate();
     std::lock_guard lock(lifecycleMutex);
     for (auto* parameter : getParameters()) static_cast<Parameter*>(parameter)->endSourceGesture();
-    client.stop();
 }
-void Processor::timerCallback()
+void Processor::collectUpdates()
 {
-    std::unique_lock lock(lifecycleMutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
-    auto status = client.status();
-    if (status.phase == BridgePhase::failed)
-    {
-        runtimeDiagnostic = juce::String::fromUTF8(status.diagnostic.c_str());
-        if (audioReady.exchange(false)) pendingNotesOff = true;
-        for (auto* parameter : getParameters()) static_cast<Parameter*>(parameter)->endSourceGesture();
-        return;
-    }
-    if (client.processId() == 0 || runtimeDiagnostic.isNotEmpty()) return;
     if (!audioReady)
     {
         auto flushed = client.flushParameters();
         if (auto* failure = std::get_if<Failure>(&flushed)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return; }
     }
-    auto pending = client.takeNotifications();
-    if (auto* failure = std::get_if<Failure>(&pending))
+    if (client.hasPendingUpdates(false))
     {
-        runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str());
-        audioReady = false;
+        notificationRevision = sourceRevision.load();
+        auto pending = client.takeNotifications();
+        if (auto* failure = std::get_if<Failure>(&pending))
+        {
+            runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str());
+            return;
+        }
+        notifications = std::get<std::vector<HostNotification>>(std::move(pending));
+        if (std::any_of(notifications.begin(), notifications.end(), [](const auto& event) { return event.opcode == 42; }))
+        {
+            auto programs = client.programInfo();
+            if (auto* info = std::get_if<ProgramInfo>(&programs)) refreshedPrograms = std::move(*info);
+            auto sequence = static_cast<int64_t>(client.parameterSequence());
+            auto values = client.parameterValues();
+            if (auto* current = std::get_if<std::vector<float>>(&values))
+                for (size_t i = 0; i < current->size(); ++i)
+                    notifications.push_back({0, static_cast<int32_t>(i), sequence, (*current)[i]});
+        }
+    }
+    if (displayRequest)
+    {
+        auto display = client.parameterDisplay(displayRequest->descriptor.index);
+        if (auto* text = std::get_if<ParameterDisplay>(&display)) displayRequest->cacheDisplay(*text);
+    }
+}
+void Processor::runUpdates(std::stop_token stop)
+{
+    using namespace std::chrono;
+    using Clock = steady_clock;
+    auto nextRefresh = Clock::now();
+    auto deadline = Clock::time_point::max();
+    unsigned attempts = 0;
+    bool failed = false;
+    while (!stop.stop_requested())
+    {
+        const auto timeout = deadline == Clock::time_point::max() ? milliseconds::max()
+            : std::max(milliseconds::zero(), ceil<milliseconds>(deadline - Clock::now()));
+        client.waitForUpdate(timeout, uiPending);
+        std::unique_lock lock(lifecycleMutex);
+        if (Clock::now() < nextRefresh)
+            updateWake.wait_until(lock, stop, nextRefresh, [] { return false; });
+        if (stop.stop_requested()) return;
+        if (uiPending)
+        {
+            // The UI was busy during delivery. Retry once the operation holding the lock finishes.
+            nextRefresh = Clock::now() + microseconds(16667);
+            triggerAsyncUpdate();
+            continue;
+        }
+        const auto now = Clock::now();
+        const auto status = client.status();
+        const bool clicked = retryClicked.exchange(false);
+        const bool manual = client.takeRetry(clicked) && (clicked || failed || status.phase == BridgePhase::failed);
+        bool notify = false;
+        if (!failed && status.phase == BridgePhase::failed)
+        {
+            failed = notify = true;
+            if (audioReady.exchange(false)) pendingNotesOff = true;
+            runtimeDiagnostic = juce::String::fromUTF8(status.diagnostic.c_str());
+            deadline = attempts < 3 ? now + seconds(1 << attempts) : Clock::time_point::max();
+        }
+        if (manual || (failed && now >= deadline))
+        {
+            if (manual) attempts = 0;
+            else ++attempts;
+            notify = true;
+            Status result;
+            try { result = reload(attempts); }
+            catch (const std::exception& e) { result = Failure{ErrorCode::plugin, e.what()}; }
+            if (auto* error = std::get_if<Failure>(&result))
+            {
+                failed = true;
+                runtimeDiagnostic = juce::String::fromUTF8(error->message.c_str());
+                deadline = attempts < 3 ? Clock::now() + seconds(1 << attempts) : Clock::time_point::max();
+            }
+            else
+            {
+                recovered = true;
+                failed = false;
+                runtimeDiagnostic.clear();
+                deadline = attempts ? Clock::now() + seconds(30) : Clock::time_point::max();
+            }
+        }
+        else if (!failed && status.phase == BridgePhase::ready)
+        {
+            if (now >= deadline)
+            {
+                attempts = 0;
+                client.resetRetries();
+                deadline = Clock::time_point::max();
+            }
+            // Resolve changed display strings off the host thread, one per refresh.
+            displayRequest = nullptr;
+            const auto sequence = client.parameterSequence();
+            if (cleanDisplaySequence != sequence)
+            {
+                for (int visited = 0; visited < getParameters().size(); ++visited)
+                {
+                    auto* parameter = static_cast<Parameter*>(getParameters()[static_cast<int>(displayCursor++ % getParameters().size())]);
+                    if (!parameter->needsDisplay()) continue;
+                    displayRequest = parameter;
+                    break;
+                }
+                if (!displayRequest) cleanDisplaySequence = sequence;
+            }
+            if (displayRequest || client.hasPendingUpdates(!audioReady))
+            {
+                try { collectUpdates(); }
+                catch (const std::exception& e) { runtimeDiagnostic = juce::String::fromUTF8(e.what()); }
+                notify = !notifications.empty() || runtimeDiagnostic.isNotEmpty();
+                if (displayRequest) client.wake();
+            }
+        }
+        nextRefresh = Clock::now() + microseconds(16667);
+        if (notify)
+        {
+            // Deliver one batch at a time. A closed editor needs no recurring UI callback.
+            uiPending = true;
+            triggerAsyncUpdate();
+        }
+    }
+}
+void Processor::handleAsyncUpdate()
+{
+    std::unique_lock lock(lifecycleMutex, std::try_to_lock);
+    if (!lock) { client.wake(); return; }
+    uiPending = false;
+    client.wake();
+    const auto restored = std::exchange(recovered, false);
+    if (restored) finishRecovery();
+    if (auto* editor = static_cast<Editor*>(getActiveEditor())) editor->refresh(restored);
+    if (runtimeDiagnostic.isNotEmpty())
+    {
+        for (auto* parameter : getParameters()) static_cast<Parameter*>(parameter)->endSourceGesture();
         return;
     }
-    bool refreshValues = false;
-    for (const auto& event : std::get<std::vector<HostNotification>>(pending))
+    auto programs = std::exchange(refreshedPrograms, {});
+    const auto revision = notificationRevision;
+    for (const auto& event : std::exchange(notifications, {}))
     {
+        // A later program selection or reentrant state recall supersedes queued values.
+        if (event.opcode != 44 && event.opcode != 13 && revision != sourceRevision.load()) continue;
         if (event.index >= 0 && event.index < getParameters().size())
         {
             auto& parameter = *static_cast<Parameter*>(getParameters()[event.index]);
             if (event.opcode == 43) parameter.beginSourceGesture();
-            if (event.opcode == 0) parameter.receiveSource(event.normalized);
+            if (event.opcode == 0 && client.isCurrent(event)) parameter.receiveSource(event.normalized);
             if (event.opcode == 44) parameter.endSourceGesture();
-        }
-        if (event.opcode == 42)
-        {
-            refreshValues = true;
-            updateHostDisplay(ChangeDetails().withProgramChanged(true).withParameterInfoChanged(true).withNonParameterStateChanged(true));
         }
         if (event.opcode == 13)
         {
@@ -86,23 +206,10 @@ void Processor::timerCallback()
             tailDuration = std::max(0.0, static_cast<double>(event.normalized));
         }
     }
-    if (refreshValues)
+    if (programs && revision == sourceRevision.load())
     {
-        auto programs = client.programInfo();
-        if (auto* info = std::get_if<ProgramInfo>(&programs)) syncPrograms(*info, true);
-        auto values = client.parameterValues();
-        if (auto* current = std::get_if<std::vector<float>>(&values))
-            for (size_t i = 0; i < current->size() && i < static_cast<size_t>(getParameters().size()); ++i)
-                static_cast<Parameter*>(getParameters()[static_cast<int>(i)])->receiveSource((*current)[i]);
-    }
-    if (getParameters().isEmpty()) return;
-    for (int visited = 0; visited < getParameters().size(); ++visited)
-    {
-        auto* parameter = static_cast<Parameter*>(getParameters()[static_cast<int>(displayCursor++ % getParameters().size())]);
-        if (!parameter->needsDisplay()) continue;
-        auto display = client.parameterDisplay(parameter->descriptor.index);
-        if (auto* text = std::get_if<ParameterDisplay>(&display)) parameter->cacheDisplay(*text);
-        break;
+        syncPrograms(*programs, true);
+        updateHostDisplay(ChangeDetails().withProgramChanged(true).withParameterInfoChanged(true).withNonParameterStateChanged(true));
     }
 }
 void Processor::prepareToPlay(double rate, int maximumBlock)
@@ -128,6 +235,7 @@ void Processor::releaseResources()
     audioReady = false;
     lastConfig.reset();
     if (client.processId()) client.releaseAudio();
+    client.wake();
 }
 TransportSnapshot Processor::transportSnapshot() const
 {
@@ -239,9 +347,14 @@ Status Processor::startSource()
     if (auto* info = std::get_if<ProgramInfo>(&programs)) syncPrograms(*info, true);
     return std::monostate{};
 }
-Status Processor::retrySource()
+void Processor::retrySource()
 {
-    std::lock_guard lock(lifecycleMutex);
+    retryClicked = true;
+    client.wake();
+}
+Status Processor::reload(unsigned attempt)
+{
+    ++sourceRevision;
     audioReady = false;
     if (payload)
     {
@@ -249,8 +362,13 @@ Status Processor::retrySource()
         if (auto* failure = std::get_if<Failure>(&checked)) return *failure;
         payload = std::make_unique<ExtractedPayload>(std::get<ExtractedPayload>(std::move(checked)));
     }
-    auto retried = payload ? client.retry() : startSource();
-    if (auto* failure = std::get_if<Failure>(&retried)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return *failure; }
+    if (payload) return client.retry(lastConfig, attempt);
+    auto retried = startSource();
+    if (std::holds_alternative<Failure>(retried) || !lastConfig) return retried;
+    return client.prepare(*lastConfig);
+}
+void Processor::finishRecovery()
+{
     if (auto restored = client.lastState())
     {
         for (size_t index = 0; index < restored->parameters.size(); ++index)
@@ -260,15 +378,11 @@ Status Processor::retrySource()
     }
     if (lastConfig)
     {
-        auto prepared = client.prepare(*lastConfig);
-        if (auto* failure = std::get_if<Failure>(&prepared)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return *failure; }
         setLatencySamples(static_cast<int>(client.latencySamples())); tailDuration = client.tailLengthSeconds();
-        const juce::ScopedLock callbackLock(getCallbackLock());
+        const juce::ScopedLock guard(getCallbackLock());
         processingPosition = 0;
         audioReady = true;
     }
-    runtimeDiagnostic.clear();
-    return std::monostate{};
 }
 juce::String Processor::diagnostic() const
 {
@@ -280,6 +394,7 @@ void Processor::setCurrentProgram(int program)
     if (program < 0 || program >= getNumPrograms()) return;
     currentProgram = program;
     client.enqueueParameter({static_cast<uint32_t>(program), 0, 0, 3});
+    ++sourceRevision;
 }
 const juce::String Processor::getProgramName(int program)
 {
@@ -345,7 +460,10 @@ void Processor::setStateInformation(const void* data, int size)
     if (auto* failure = std::get_if<Failure>(&valid)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return; }
     auto restored = client.restoreState(state);
     if (auto* failure = std::get_if<Failure>(&restored)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); audioReady = false; return; }
+    ++sourceRevision;
+    for (auto* parameter : getParameters()) static_cast<Parameter*>(parameter)->endSourceGesture();
     cacheState(state);
+    client.wake();
     if (client.processId())
     {
         auto actual = client.lastState();

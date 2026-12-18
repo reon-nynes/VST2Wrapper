@@ -161,6 +161,15 @@ static LRESULT CALLBACK editorProcedure(HWND window, UINT message, WPARAM wParam
         instance->host(&instance->effect, 0, 0, 0, nullptr, instance->gain.load());
         return 0;
     }
+    if (instance && message == WM_COMMAND && LOWORD(wParam) == 117)
+    {
+        instance->gain = 0.75f;
+        instance->host(&instance->effect, 0, 0, 0, nullptr, 0.75f);
+        SetPropW(window, L"NyteraFixtureBusy", reinterpret_cast<HANDLE>(1));
+        Sleep(750);
+        RemovePropW(window, L"NyteraFixtureBusy");
+        return 0;
+    }
     if (instance && message == WM_PAINT)
     {
         PAINTSTRUCT paint;

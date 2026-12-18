@@ -50,7 +50,7 @@ public:
         sendValueChangedMessageToListeners(next);
         if (implicit) endChangeGesture();
     }
-    bool needsDisplay() { return displayDirty.exchange(false); }
+    bool needsDisplay() { return displayDirty.load(std::memory_order_relaxed) && displayDirty.exchange(false); }
     void cacheValue(float next)
     {
         value.store(juce::jlimit(0.0f, 1.0f, next), std::memory_order_relaxed);

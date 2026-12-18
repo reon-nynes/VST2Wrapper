@@ -1,4 +1,4 @@
-# Nytera VST2 Wrapper
+# Nytera VST2 Wrapper 1.0.0
 
 A Windows application that generates a dedicated **single-file x64 VST3** from an x86 or x64 VST2 DLL. Each output embeds its source DLL and matching helper. The converted plugin presents the source's original editor in REAPER.
 
@@ -10,14 +10,30 @@ Build output is staged in `out/package`. Keep `NyteraVST2Wrapper.exe`, the `runt
 2. Choose or drop a VST2 DLL. Select **Inspect** to read its architecture, parameters, routing and dependencies.
 3. If the source needs portable companion files, select their root under **Support files** and inspect again. The directory structure is preserved relative to the embedded DLL.
 4. Use **Test original editor** to open the source interface from the same packaged/extracted runtime used by a conversion.
-5. Choose an output ending in `.vst3`, then select **Generate VST3**.
+5. Choose a **Bridge process** option and an output ending in `.vst3`, then select **Generate VST3**.
 6. Copy the resulting file to your REAPER VST search folder and rescan under **Preferences → Plug-ins → VST**.
 
 Export runs with the shipped templates and helpers. A compiler is required to build this project. End-user generation uses the staged application assets.
 
 Each output has a permanent binding. Converting different source bytes creates a different plugin identity. Regenerating with the same DLL preserves source-derived class and parameter IDs. Renaming the generated file preserves its identity.
 
-Version 0.3.0 reduces UI stalls in hosts such as Audcore by waking the helper when a control request arrives, even with the editor closed. Regenerate older conversions from the same source DLL to embed the fix. Close your host before replacing a loaded VST3.
+The wrapper waits for notifications, parameter changes and helper exits. A background thread handles requests and batches UI updates at up to 60 Hz. While the source editor is visible, the helper also services VST2 editor idle callbacks at about 60 Hz. With the editor closed, the wrapper runs no recurring UI timer. The plugin itself may still do background work.
+
+Regenerate older conversions from the same source DLL to embed these changes or switch sharing modes. Close your host before replacing a loaded VST3.
+
+## Bridge sharing
+
+Each generated editor has a thin header above the native controls. It shows the bundled NyteraBridge version, the VST2 architecture and the running process ID (PID). Editors with the same PID share a bridge. After recovery the header shows the replacement PID. If no bridge is available it reads **Offline**.
+
+| Bridge process | What shares a helper within one host process |
+| --- | --- |
+| One per instance (default) | Each instance has its own helper for crash isolation. |
+| One per plugin | Instances loaded from the same extracted source DLL share a helper. |
+| One per architecture | Different plugins share one x86 helper and one x64 helper as needed. |
+
+Sharing requires identical helper builds and matching sharing modes. Each instance keeps its own audio buffers, parameters, state and editor. A crash silences every instance on that helper. Closing the last instance releases the process. If a plugin hangs, its thread can remain in the shared process until then. Use isolation for plugins that misbehave when loaded together. Use isolation or one helper per plugin if a plugin needs its DLL folder as the process working directory.
+
+Version 1.0.0 checks the broker's process identity and authenticated connection independently of Windows job membership. This allows shared bridges to be reused when a sandbox simulates job assignment. A shared bridge also watches for host exit and for its last instance to close.
 
 The source's installation, activation, external data and installed runtimes remain prerequisites when the source relies on them. The import report lists statically declared DLL imports. Additional files loaded dynamically can be identified by the source's own diagnostics. Select portable support files where applicable and retest.
 
@@ -29,7 +45,9 @@ For a source without a bank chunk, the fallback captures its selected program an
 
 The runtime extracts verified payloads automatically under `%LOCALAPPDATA%\Nytera\VST2Wrapper\Cache`. Instances share complete content-addressed payloads and keep an active lease. Idle cache entries are eligible for cleanup after 30 days. A missing cache is reconstructed from the converted file.
 
-A failed instance outputs silence and preserves its last complete captured state. Its editor displays a diagnostic and **Retry this plugin**. Retry verifies the same payload, relaunches its matched helper and restores the recoverable state. Each instance owns its helper job. Closing a project or the application cleans up those processes with bounded waits.
+On failure, the wrapper outputs silence and tries to reconnect after 1, 2 and 4 seconds. A crash shortly after a restart counts toward the same limit. After 30 seconds of stable operation, the next failure gets three attempts again. If the attempts run out, affected instances stay silent. Press **Retry** in any affected editor to reconnect the group, including instances with closed editors.
+
+Recovery verifies the payload and restores each instance's last complete captured state. Changes since that snapshot may be lost. Retry cannot repair an incompatible or repeatedly crashing source DLL.
 
 ## Supported bridge behavior
 
@@ -80,14 +98,14 @@ Core code is organized under `src/common`, `src/bridge`, `src/helper`, `src/pack
 The Windows release workflow runs when a `v*` tag is pushed or a GitHub release is published. It builds the x64 generator and templates plus both helper architectures on Windows Server 2022, runs the native test suites, and attaches the Windows ZIP, matching source ZIP and SHA-256 checksums to the tagged release. A manual workflow run on a branch uploads build artifacts for verification.
 
 ```powershell
-git tag v0.3.0
-git push origin v0.3.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 The Windows ZIP contains the staged application and runtime assets. The source ZIP includes the tagged project, patched JUCE sources, the pinned VST2 SDK and dependency Git metadata for an offline dependency rebuild. Build it with the same `scripts/Build.ps1` command. Packaging can also run locally after committing the source and building Release.
 
 ```powershell
-pwsh -File scripts/Package.ps1 -Version v0.3.0
+pwsh -File scripts/Package.ps1 -Version v1.0.0
 ```
 
 ## License

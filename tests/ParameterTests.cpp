@@ -97,8 +97,11 @@ TEST("Parameter.Gestures")
 {
     ParameterSession session;
     ParameterEditor editor(session.client);
+    CHECK(!session.client.hasPendingUpdates(true));
     SendMessageW(editor.original, WM_LBUTTONDOWN, 0, 0);
+    CHECK(session.client.hasPendingUpdates(false));
     auto events = require(session.client.takeNotifications());
+    CHECK(!session.client.hasPendingUpdates(false));
     CHECK(events.size() == 3);
     CHECK(events[0].opcode == 43 && events[1].opcode == 0 && events[2].opcode == 44);
     CHECK(events[1].index == 0 && events[1].normalized == 0.75f);
@@ -224,9 +227,9 @@ struct RecordingHandler : IComponentHandler
     { values.push_back({id, value}); if (onEdit) onEdit(); return kResultOk; }
     tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
 };
-static void pumpMessages()
+static void pumpMessages(int milliseconds = 350)
 {
-    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
     do
     {
         MSG message;
@@ -278,6 +281,17 @@ struct ParameterPlugin
         CHECK(view && view->attached(window, kPlatformTypeHWND) == kResultOk);
         pumpMessages();
     }
+    HWND originalEditor() const
+    {
+        HWND result = nullptr;
+        EnumChildWindows(window, [](HWND child, LPARAM target) -> BOOL
+        {
+            wchar_t name[128] {}; GetClassNameW(child, name, 128);
+            if (std::wstring(name) == L"NyteraFixtureEditor") *reinterpret_cast<HWND*>(target) = child;
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&result));
+        return result;
+    }
 };
 static void parameterThroughVst3(bool captureDuringEdit)
 {
@@ -296,13 +310,7 @@ static void parameterThroughVst3(bool captureDuringEdit)
     String128 text {};
     CHECK(plugin.controller->getParamStringByValue(id, 0.25, text) == kResultOk);
     CHECK(std::u16string(reinterpret_cast<const char16_t*>(text)) == u"0.25");
-    HWND original = nullptr;
-    EnumChildWindows(plugin.window, [](HWND window, LPARAM context) -> BOOL
-    {
-        wchar_t name[128]; GetClassNameW(window, name, 128);
-        if (std::wstring(name) == L"NyteraFixtureEditor") { *reinterpret_cast<HWND*>(context) = window; return FALSE; }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&original));
+    HWND original = plugin.originalEditor();
     CHECK(original != nullptr);
     CHECK(plugin.handler.begins == 0 && plugin.handler.ends == 0);
     bool captured = false;
@@ -319,6 +327,38 @@ static void parameterThroughVst3(bool captureDuringEdit)
     if (captureDuringEdit) CHECK(captured);
 }
 TEST("Parameter.Vst3Entry") { parameterThroughVst3(false); }
+TEST("Parameter.BusyEditor")
+{
+    auto root = std::filesystem::path(NYTERA_SOURCE_ROOT);
+    auto folder = root / "out/parameter-tests" / std::to_string(GetCurrentProcessId());
+    std::filesystem::create_directories(folder);
+    auto instance = require(Vst2Instance::open(NYTERA_FIXTURE));
+    auto manifest = require(instance->inspect());
+    auto path = folder / "Busy.vst3";
+    manifest.shareBridge = true;
+    require(writePackage({manifest, NYTERA_EFFECT_TEMPLATE, root / "out/build/x64/" NYTERA_TEST_CONFIG "/NyteraBridge.exe", NYTERA_FIXTURE, {}}, path));
+    ParameterPlugin plugin(path), other(path);
+    plugin.openEditor();
+    other.openEditor();
+    auto original = plugin.originalEditor(), sibling = other.originalEditor();
+    CHECK(original && sibling);
+    DWORD first = 0, second = 0;
+    GetWindowThreadProcessId(original, &first);
+    GetWindowThreadProcessId(sibling, &second);
+    CHECK(first && first == second);
+    CHECK(PostMessageW(original, WM_COMMAND, 117, 0));
+    auto deadline = GetTickCount64() + 1000;
+    while (!GetPropW(original, L"NyteraFixtureBusy") && GetTickCount64() < deadline) Sleep(1);
+    CHECK(GetPropW(original, L"NyteraFixtureBusy"));
+    CHECK(PostMessageW(sibling, WM_COMMAND, 116, 0));
+    pumpMessages();
+    CHECK(GetPropW(original, L"NyteraFixtureBusy"));
+    CHECK(other.handler.values.size() == 1 && plugin.handler.values.empty());
+    pumpMessages();
+    pumpMessages();
+    CHECK(plugin.controller->getParamNormalized(manifest.parameters[0].vst3Id) == 0.75);
+    CHECK(plugin.handler.begins == 1 && plugin.handler.ends == 1);
+}
 TEST("Parameter.EditorTracking")
 {
     auto folder = std::filesystem::path(NYTERA_SOURCE_ROOT) / "out/parameter-tests" / std::to_string(GetCurrentProcessId());
@@ -330,13 +370,7 @@ TEST("Parameter.EditorTracking")
     require(writePackage({manifest, NYTERA_EFFECT_TEMPLATE, helper, NYTERA_FIXTURE, {}}, path));
     ParameterPlugin plugin(path);
     plugin.openEditor();
-    HWND original = nullptr;
-    EnumChildWindows(plugin.window, [](HWND window, LPARAM context) -> BOOL
-    {
-        wchar_t name[128] {}; GetClassNameW(window, name, 128);
-        if (std::wstring(name) == L"NyteraFixtureEditor") *reinterpret_cast<HWND*>(context) = window;
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&original));
+    HWND original = plugin.originalEditor();
     CHECK(original);
     struct EndTracking { HWND window; ~EndTracking() { RemovePropW(window, L"NyteraFixtureTracking"); } } endTracking {original};
     CHECK(PostMessageW(original, WM_COMMAND, 115, 0));
@@ -482,24 +516,39 @@ TEST("Editor.ContentScale")
             return view->onSize(size);
         }
     } frame(plugin);
-    HWND original = nullptr;
-    EnumChildWindows(plugin.window, [](HWND window, LPARAM result) -> BOOL
-    {
-        wchar_t type[128] {}; GetClassNameW(window, type, 128);
-        if (std::wstring(type) == L"NyteraFixtureEditor") *reinterpret_cast<HWND*>(result) = window;
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&original));
+    HWND original = plugin.originalEditor();
     CHECK(original);
     IPlugViewContentScaleSupport* raw = nullptr;
     CHECK(plugin.view->queryInterface(IPlugViewContentScaleSupport::iid, reinterpret_cast<void**>(&raw)) == kResultOk);
     auto release = [](IPlugViewContentScaleSupport* support) { support->release(); };
     std::unique_ptr<IPlugViewContentScaleSupport, decltype(release)> support(raw, release);
+    auto checkLayout = [&](int width, int height, int header)
+    {
+        ViewRect size {};
+        CHECK(plugin.view->getSize(&size) == kResultOk);
+        CHECK(std::abs(size.getWidth() - width) <= 1 && std::abs(size.getHeight() - height - header) <= 1);
+        RECT editor {}, peer {};
+        CHECK(GetWindowRect(original, &editor) && GetWindowRect(GetWindow(plugin.window, GW_CHILD), &peer));
+        CHECK(editor.right - editor.left == width && editor.bottom - editor.top == height);
+        CHECK(editor.left == peer.left && std::abs(editor.top - peer.top - header) <= 1);
+        // Check the intermediate native containers too. A child can extend past a clipped parent.
+        for (auto parent = GetParent(original); ; parent = GetParent(parent))
+        {
+            RECT bounds {};
+            CHECK(parent && GetWindowRect(parent, &bounds));
+            CHECK(editor.left >= bounds.left && editor.top >= bounds.top
+                && editor.right <= bounds.right + 1 && editor.bottom <= bounds.bottom + 1);
+            if (parent == plugin.window) break;
+        }
+    };
     for (float factor : {1.0f, 1.5f, 2.0f, 1.0f})
     {
         CHECK(support->setContentScaleFactor(factor) == kResultOk); pumpMessages();
-        RECT editor {}, parent {}; GetWindowRect(original, &editor); GetWindowRect(plugin.window, &parent);
-        CHECK(editor.left >= parent.left && editor.top >= parent.top && editor.right <= parent.right + 1 && editor.bottom <= parent.bottom + 1);
+        checkLayout(320, 160, static_cast<int>(20 * factor));
     }
+    SendMessageW(original, WM_COMMAND, 102, 0);
+    pumpMessages();
+    checkLayout(400, 200, 20);
 }
 struct MidiPlugin : ParameterPlugin
 {
@@ -511,18 +560,22 @@ struct MidiPlugin : ParameterPlugin
     ProcessData data;
     TestEventList incoming, outgoing;
     int64_t position = 0;
-    static std::filesystem::path package(const char* name)
+    enum class Sharing { none, plugin, architecture };
+    static std::filesystem::path package(const char* name, Sharing sharing = Sharing::none)
     {
         auto root = std::filesystem::path(NYTERA_SOURCE_ROOT);
         auto folder = root / "out/midi-integration" / (std::string(name) + std::to_string(GetCurrentProcessId()));
         std::filesystem::create_directories(folder);
         auto source = root / "out/build/x64/" NYTERA_TEST_CONFIG "/NyteraInstrumentFixture.dll";
         auto native = require(Vst2Instance::open(source)); auto manifest = require(native->inspect());
+        manifest.shareBridge = sharing == Sharing::plugin;
+        manifest.shareArchitecture = sharing == Sharing::architecture;
         auto path = folder / "Midi.vst3";
         require(writePackage({manifest, NYTERA_INSTRUMENT_TEMPLATE, root / "out/build/x64/" NYTERA_TEST_CONFIG "/NyteraBridge.exe", source, {}}, path));
         return path;
     }
-    explicit MidiPlugin(const char* name) : ParameterPlugin(package(name))
+    explicit MidiPlugin(const char* name) : MidiPlugin(package(name)) {}
+    explicit MidiPlugin(const std::filesystem::path& path) : ParameterPlugin(path)
     {
         CHECK(component->queryInterface(IAudioProcessor::iid, reinterpret_cast<void**>(&audio)) == kResultOk);
         ProcessSetup setup {kOffline, kSample32, 64, 48000};
@@ -544,18 +597,131 @@ struct MidiPlugin : ParameterPlugin
         context.projectTimeSamples = position; outgoing.events.clear();
         auto result = audio->process(data); position += data.numSamples; return result;
     }
-    HWND originalEditor() const
-    {
-        HWND result = nullptr;
-        EnumChildWindows(window, [](HWND child, LPARAM target) -> BOOL
-        {
-            wchar_t name[128] {}; GetClassNameW(child, name, 128);
-            if (std::wstring(name) == L"NyteraFixtureEditor") *reinterpret_cast<HWND*>(target) = child;
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&result));
-        return result;
-    }
 };
+static void clickRetry(ParameterPlugin& plugin, RECT originalBounds)
+{
+    std::unique_ptr<HWND__, decltype(&DestroyWindow)> overlap(CreateWindowExW(WS_EX_TOPMOST, L"BUTTON",
+        L"Nytera test input overlap", WS_POPUP | WS_VISIBLE, originalBounds.left, originalBounds.top,
+        originalBounds.right - originalBounds.left, originalBounds.bottom - originalBounds.top,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), &DestroyWindow);
+    CHECK(overlap);
+    CHECK(SetWindowPos(plugin.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW));
+    SetForegroundWindow(plugin.window);
+    HWND peer = GetWindow(plugin.window, GW_CHILD); CHECK(peer);
+    SetFocus(peer);
+    RECT failed {}; CHECK(GetWindowRect(peer, &failed));
+    auto dpi = GetDpiForWindow(peer);
+    CHECK(std::abs(originalBounds.top - failed.top - MulDiv(20, dpi, 96)) <= 1);
+    CHECK(failed.bottom + 1 >= originalBounds.bottom);
+    POINT point {(originalBounds.left + originalBounds.right) / 2, originalBounds.bottom - MulDiv(31, dpi, 96)};
+    ScreenToClient(peer, &point);
+    POINT screen = point; ClientToScreen(peer, &screen); SetCursorPos(screen.x, screen.y);
+    CHECK(WindowFromPoint(screen) == peer);
+    auto coordinate = MAKELPARAM(point.x, point.y);
+    SendMessageW(peer, WM_MOUSEMOVE, 0, coordinate);
+    SendMessageW(peer, WM_LBUTTONDOWN, MK_LBUTTON, coordinate); SendMessageW(peer, WM_LBUTTONUP, 0, coordinate);
+    pumpMessages();
+}
+static DWORD editorProcess(const ParameterPlugin& plugin)
+{
+    DWORD pid = 0;
+    CHECK(plugin.window && GetWindowThreadProcessId(plugin.originalEditor(), &pid));
+    CHECK(pid && pid != GetCurrentProcessId());
+    return pid;
+}
+static void sharedRetry(bool automatic)
+{
+    auto path = MidiPlugin::package("shared-retry", automatic ? MidiPlugin::Sharing::architecture : MidiPlugin::Sharing::plugin);
+    auto id = require(readPackageManifest(path)).parameters.at(0).vst3Id;
+    MidiPlugin first(path), second(path), closed(path);
+    first.openEditor();
+    second.openEditor();
+    auto helperPid = editorProcess(first);
+    CHECK(editorProcess(second) == helperPid);
+    std::unique_ptr<ParameterPlugin> effect;
+    TestStateStream effectState;
+    if (automatic)
+    {
+        auto build = std::filesystem::path(NYTERA_SOURCE_ROOT) / "out/build/x64/" NYTERA_TEST_CONFIG;
+        auto source = build / "NyteraStateFixture.dll";
+        auto native = require(Vst2Instance::open(source));
+        auto manifest = require(native->inspect());
+        manifest.shareArchitecture = true;
+        auto effectPath = path.parent_path() / "Effect.vst3";
+        require(writePackage({manifest, NYTERA_EFFECT_TEMPLATE, build / "NyteraBridge.exe", source, {}}, effectPath));
+        effect = std::make_unique<ParameterPlugin>(effectPath);
+        effect->openEditor();
+        CHECK(editorProcess(*effect) == helperPid);
+        CHECK(effect->controller->setParamNormalized(manifest.parameters[0].vst3Id, 0.875) == kResultOk);
+        CHECK(effect->component->getState(&effectState) == kResultOk && !effectState.bytes.empty());
+    }
+    RECT bounds {}; CHECK(GetWindowRect(first.originalEditor(), &bounds));
+    std::array plugins {&first, &second, &closed};
+    std::array gains {0.25f, 0.75f, 0.125f};
+    Event note {}; note.type = Event::kNoteOnEvent; note.noteOn.pitch = 60; note.noteOn.velocity = 1;
+    auto render = [](MidiPlugin& plugin, float gain)
+    {
+        CHECK(plugin.process() == kResultOk);
+        for (auto* channel : plugin.channels)
+            CHECK(std::all_of(channel, channel + plugin.data.numSamples, [gain](float sample) { return sample == gain; }));
+    };
+    for (size_t i = 0; i < plugins.size(); ++i)
+    {
+        auto& plugin = *plugins[i];
+        CHECK(plugin.controller->setParamNormalized(id, gains[i]) == kResultOk);
+        plugin.incoming.events = {note};
+        render(plugin, gains[i]);
+        TestStateStream saved;
+        CHECK(plugin.component->getState(&saved) == kResultOk && !saved.bytes.empty());
+    }
+    auto crash = [&]
+    {
+        Handle helper(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, helperPid));
+        CHECK(TerminateProcess(helper.get(), 1)); CHECK(WaitForSingleObject(helper.get(), 1000) == WAIT_OBJECT_0);
+        pumpMessages();
+        for (auto* plugin : plugins) render(*plugin, 0);
+    };
+    auto checkRestored = [&]
+    {
+        // The closed instance must recover without opening its editor.
+        for (size_t i = 0; i < plugins.size(); ++i) render(*plugins[i], gains[i]);
+        auto newProcess = editorProcess(first);
+        CHECK(newProcess != helperPid && editorProcess(second) == newProcess);
+        if (effect)
+        {
+            CHECK(editorProcess(*effect) == newProcess);
+            TestStateStream restored;
+            CHECK(effect->component->getState(&restored) == kResultOk && restored.bytes == effectState.bytes);
+        }
+        helperPid = newProcess;
+    };
+    if (automatic)
+    {
+        for (auto delay : {1000u, 2000u, 4000u})
+        {
+            auto start = GetTickCount64();
+            crash();
+            while (!first.originalEditor() && GetTickCount64() - start < delay + 3000) pumpMessages(25);
+            CHECK(first.originalEditor() && GetTickCount64() - start + 100 >= delay);
+            pumpMessages();
+            checkRestored();
+        }
+    }
+    crash();
+    if (automatic)
+    {
+        // Wait beyond the next exponential backoff to rule out a fourth retry.
+        pumpMessages(8200);
+        CHECK(!first.originalEditor() && !second.originalEditor() && !effect->originalEditor());
+        for (auto* plugin : plugins) render(*plugin, 0);
+    }
+    clickRetry(first, bounds);
+    checkRestored();
+    closed.openEditor();
+    CHECK(editorProcess(closed) == helperPid);
+}
+TEST("Recovery.SharedRetry") { sharedRetry(false); }
+TEST("Recovery.AutoRetry") { sharedRetry(true); }
 TEST("Recovery.MidiTimeline")
 {
     MidiPlugin plugin("retry"); plugin.openEditor();
@@ -567,9 +733,8 @@ TEST("Recovery.MidiTimeline")
         CHECK(plugin.process() == kResultOk);
     }
     CHECK(plugin.left.back() == 0.5f);
-    HWND original = plugin.originalEditor(); CHECK(original);
-    RECT originalBounds {}; GetWindowRect(original, &originalBounds);
-    DWORD oldProcess = 0; GetWindowThreadProcessId(original, &oldProcess);
+    RECT originalBounds {}; CHECK(GetWindowRect(plugin.originalEditor(), &originalBounds));
+    auto oldProcess = editorProcess(plugin);
     Handle helper(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, oldProcess));
     CHECK(TerminateProcess(helper.get(), 1)); CHECK(WaitForSingleObject(helper.get(), 1000) == WAIT_OBJECT_0);
     pumpMessages();
@@ -579,25 +744,8 @@ TEST("Recovery.MidiTimeline")
     CHECK(plugin.process() == kResultOk && plugin.outgoing.events.size() == 16);
     for (const auto& event : plugin.outgoing.events)
         CHECK(event.type == Event::kLegacyMIDICCOutEvent && event.midiCCOut.controlNumber == 123);
-    std::unique_ptr<HWND__, decltype(&DestroyWindow)> overlap(CreateWindowExW(WS_EX_TOPMOST, L"BUTTON",
-        L"Nytera test input overlap", WS_POPUP | WS_VISIBLE, originalBounds.left, originalBounds.top,
-        originalBounds.right - originalBounds.left, originalBounds.bottom - originalBounds.top,
-        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), &DestroyWindow);
-    CHECK(overlap);
-    CHECK(SetWindowPos(plugin.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW));
-    SetForegroundWindow(plugin.window);
-    HWND peer = GetWindow(plugin.window, GW_CHILD); CHECK(peer);
-    SetFocus(peer);
-    POINT point {(originalBounds.left + originalBounds.right) / 2, originalBounds.bottom - MulDiv(31, GetDpiForWindow(peer), 96)};
-    ScreenToClient(peer, &point);
-    POINT screen = point; ClientToScreen(peer, &screen); SetCursorPos(screen.x, screen.y);
-    CHECK(WindowFromPoint(screen) == peer);
-    auto coordinate = MAKELPARAM(point.x, point.y);
-    SendMessageW(peer, WM_MOUSEMOVE, 0, coordinate);
-    SendMessageW(peer, WM_LBUTTONDOWN, MK_LBUTTON, coordinate); SendMessageW(peer, WM_LBUTTONUP, 0, coordinate);
-    pumpMessages();
-    original = plugin.originalEditor(); CHECK(original);
-    DWORD newProcess = 0; GetWindowThreadProcessId(original, &newProcess); CHECK(newProcess != oldProcess);
+    clickRetry(plugin, originalBounds);
+    CHECK(editorProcess(plugin) != oldProcess);
     bool echoed = false;
     for (int block = 0; block < 6; ++block)
     {
