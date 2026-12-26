@@ -8,6 +8,7 @@
 #include <mutex>
 #include <atomic>
 #include <cmath>
+#include <utility>
 namespace nytera
 {
 struct BridgeClient::Impl
@@ -223,7 +224,7 @@ struct BridgeClient::Impl
         if (!audio) return silence(ProcessResult::failed);
         auto skipped = skippedSamples.exchange(0);
         if (skipped) audio->skipSamples(skipped);
-        collectParameters(events);
+        collectParameters(events, block.samples != 0);
         auto result = audio->process(block, events, transport);
         if (result == ProcessResult::underrun) ++consecutiveUnderruns;
         else consecutiveUnderruns = 0;
@@ -233,7 +234,9 @@ struct BridgeClient::Impl
     }
     std::unique_ptr<AudioTransport> audio;
     uint32_t audioGeneration = 0;
-    std::unique_ptr<BoundedQueue<ParameterEvent, 8192>> parameterQueue = std::make_unique<BoundedQueue<ParameterEvent, 8192>>();
+    using ParameterQueue = BoundedQueue<ParameterEvent, 8192, true>;
+    std::unique_ptr<ParameterQueue> parameterQueue = std::make_unique<ParameterQueue>();
+    size_t previousParameterEnd = 0;
     std::vector<ParameterEvent> parameterScratch;
     std::atomic<bool> parameterOverflow {false};
     uint32_t parameterCount = 0;
@@ -244,7 +247,7 @@ struct BridgeClient::Impl
     };
     std::unique_ptr<HostParameter[]> hostParameters = std::make_unique<HostParameter[]>(65536);
     std::atomic<uint64_t> parameterSequence {0};
-    void collectParameters(EventBlockView& events)
+    void collectParameters(EventBlockView& events, bool submittingAudio)
     {
         parameterScratch.clear();
         for (auto event : events.parameters)
@@ -254,7 +257,10 @@ struct BridgeClient::Impl
             parameterScratch.push_back(event);
         }
         ParameterEvent event;
-        while (parameterScratch.size() < 8192 && parameterQueue->pop(event)) parameterScratch.push_back(event);
+        // Zero-frame calls never submit a slot. Leave queued edits available to
+        // the control worker, even if this transport is released before playback.
+        if (submittingAudio)
+            while (parameterScratch.size() < 8192 && parameterQueue->pop(event)) parameterScratch.push_back(event);
         events.parameters = parameterScratch;
         if (parameterOverflow.load() && audio) InterlockedExchange(&audio->shared().header().error, 1);
     }
@@ -560,9 +566,10 @@ void BridgeClient::resetRetries()
 bool BridgeClient::hasPendingUpdates(bool includeParameters) const noexcept
 {
     auto current = impl->session.load();
-    return current && ((includeParameters && !impl->parameterQueue->empty())
+    return current && ((includeParameters && hasPendingParameters())
         || WaitForSingleObject(current->control->notificationEvent(), 0) == WAIT_OBJECT_0);
 }
+bool BridgeClient::hasPendingParameters() const noexcept { return !impl->parameterQueue->empty(); }
 uint64_t BridgeClient::parameterSequence() const noexcept { return impl->parameterSequence.load(); }
 bool BridgeClient::isCurrent(const HostNotification& event) const noexcept
 {
@@ -722,14 +729,28 @@ Result<std::vector<float>> BridgeClient::parameterValues()
     }
     catch (const std::exception& error) { return Failure{ErrorCode::invalidData, error.what()}; }
 }
-Status BridgeClient::flushParameters()
+Status BridgeClient::flushParameters(bool deferNew)
 {
-    if (impl->parameterQueue->empty()) return std::monostate{};
+    if (!hasPendingParameters()) return std::monostate{};
+    // Give the audio callback first use of each edit. Only flush edits still
+    // queued from the previous update tick if the host has prepared audio.
+    auto& queue = *impl->parameterQueue;
+    auto end = queue.writePosition();
+    if (deferNew) end = std::exchange(impl->previousParameterEnd, end);
+    auto cursor = queue.readPosition();
+    if (static_cast<intptr_t>(end - cursor) <= 0) return std::monostate{};
     Writer writer;
     std::vector<ParameterEvent> pending;
-    pending.reserve(8192);
+    pending.reserve(end - cursor);
     ParameterEvent event;
-    while (pending.size() < 8192 && impl->parameterQueue->pop(event)) pending.push_back(event);
+    // Playback may start while the helper's UI thread is busy. Keep these edits
+    // available to the first audio block until the control request succeeds.
+    // The helper ignores repeat deliveries with the same sequence number.
+    while (cursor != end && queue.peek(cursor, event))
+    {
+        pending.push_back(event);
+        ++cursor;
+    }
     if (pending.empty()) return std::monostate{};
     writer.number(static_cast<uint32_t>(pending.size()));
     for (const auto& parameter : pending)
@@ -739,6 +760,7 @@ Status BridgeClient::flushParameters()
     }
     auto reply = request(ControlCommand::parameter, writer.bytes, std::chrono::seconds(2));
     if (auto* failure = std::get_if<Failure>(&reply)) return *failure;
+    while (queue.pop(event, cursor)) {}
     return std::monostate{};
 }
 Status BridgeClient::releaseAudio()

@@ -212,7 +212,14 @@ static intptr_t __cdecl control(vst_effect_t* effect, int32_t opcode, int32_t in
         case 29:
             return value >= 0 && value < effect->num_programs ? copyText(pointer, instance.programNames[value]) : 0;
         case VST_EFFECT_OPCODE_SUSPEND_RESUME:
-            if (value && (instance.flags & 8192)) instance.gain = 0.5f;
+            if (value && (instance.flags & 8192))
+            {
+                // Some effects report intermediate values as automation during resume.
+                instance.gain = 0.5f;
+                instance.host(effect, 43, 0, 0, nullptr, 0);
+                instance.host(effect, 0, 0, 0, nullptr, instance.gain.load());
+                instance.host(effect, 44, 0, 0, nullptr, 0);
+            }
             return 1;
         case VST_EFFECT_OPCODE_GET_CHUNK_DATA:
         {

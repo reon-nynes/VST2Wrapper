@@ -121,6 +121,40 @@ TEST("Parameter.StaleEditor")
     CHECK(require(session.client.parameterValues())[0] == 0.8f);
     session.client.closeEditor();
 }
+TEST("Parameter.PlaybackDuringFlush")
+{
+    ParameterSession session;
+    require(session.client.prepare({48000, 64, 2, 2, true}));
+    ParameterEditor editor(session.client);
+    CHECK(PostMessageW(editor.original, WM_COMMAND, 117, 0));
+    auto deadline = GetTickCount64() + 1000;
+    while (!GetPropW(editor.original, L"NyteraFixtureBusy") && GetTickCount64() < deadline) Sleep(1);
+    CHECK(GetPropW(editor.original, L"NyteraFixtureBusy"));
+    session.client.enqueueParameter({0, 0, 0.125f, 1});
+    require(session.client.flushParameters(true));
+    CHECK(session.client.hasPendingParameters());
+    // The control pipe is blocked in the editor, but the audio worker can run.
+    Status flushed;
+    std::atomic<bool> started {false};
+    std::jthread worker([&] { started = true; flushed = session.client.flushParameters(true); });
+    while (!started) std::this_thread::yield();
+    deadline = GetTickCount64() + 100;
+    while (session.client.hasPendingParameters() && GetTickCount64() < deadline) Sleep(1);
+    CHECK(GetPropW(editor.original, L"NyteraFixtureBusy"));
+    std::array<float, 64> input, left, right;
+    input.fill(1);
+    std::array<const float*, 2> inputs {input.data(), input.data()};
+    std::array<float*, 2> outputs {left.data(), right.data()};
+    CHECK(session.client.process(AudioBlockView{inputs, outputs, 64}, {}, {}) == ProcessResult::rendered);
+    CHECK(left[0] == 0.125f);
+    session.client.enqueueParameter({0, 0, 0.25f, 1});
+    worker.join();
+    require(flushed);
+    CHECK(session.client.hasPendingParameters());
+    CHECK(session.client.process(AudioBlockView{inputs, outputs, 64}, {}, {}) == ProcessResult::rendered);
+    CHECK(left[0] == 0.25f);
+    session.client.closeEditor();
+}
 TEST("Parameter.EditorPreservesValues")
 {
     ParameterSession session;
@@ -399,7 +433,7 @@ TEST("Parameter.EditorTracking")
     CHECK(plugin.handler.begins == 1 && plugin.handler.ends == 1);
 }
 TEST("State.ReentrantSnapshot") { parameterThroughVst3(true); }
-static void stateThroughVst3(bool programs)
+static std::filesystem::path packageStatePlugin(bool programs)
 {
     auto root = std::filesystem::path(NYTERA_SOURCE_ROOT);
     auto folder = root / "out/state-vst3-tests" / std::to_string(GetCurrentProcessId());
@@ -409,8 +443,56 @@ static void stateThroughVst3(bool programs)
     auto manifest = require(instance->inspect());
     auto path = folder / "State.vst3";
     require(writePackage({manifest, NYTERA_EFFECT_TEMPLATE, root / "out/build/x64/" NYTERA_TEST_CONFIG "/NyteraBridge.exe", source, {}}, path));
+    return path;
+}
+TEST("State.CopyBeforeActivation")
+{
+    auto path = packageStatePlugin(false);
+    auto id = require(readPackageManifest(path)).parameters.at(0).vst3Id;
+    ParameterPlugin original(path), copy(path), next(path);
+    CHECK(original.controller->setParamNormalized(id, 0.625) == kResultOk);
+    TestStateStream saved;
+    CHECK(original.component->getState(&saved) == kResultOk);
+    CHECK(copy.component->setState(&saved) == kResultOk);
+    CHECK(copy.controller->getParamNormalized(id) == 0.625);
+    CHECK(copy.controller->setParamNormalized(id, 0.125) == kResultOk);
+    TestStateStream edited;
+    CHECK(copy.component->getState(&edited) == kResultOk);
+    CHECK(next.component->setState(&edited) == kResultOk);
+    CHECK(next.controller->getParamNormalized(id) == 0.125);
+    // Starting the helper also verifies the opaque VST2 chunk, not just its parameter list.
+    next.openEditor();
+    CHECK(next.originalEditor());
+    CHECK(next.controller->getParamNormalized(id) == 0.125);
+    CHECK(original.controller->getParamNormalized(id) == 0.625);
+}
+TEST("State.ValidAfterRejected")
+{
+    auto path = packageStatePlugin(false);
+    auto id = require(readPackageManifest(path)).parameters.at(0).vst3Id;
+    ParameterPlugin original(path), copy(path);
+    CHECK(original.controller->setParamNormalized(id, 0.125) == kResultOk);
+    TestStateStream saved;
+    CHECK(original.component->getState(&saved) == kResultOk && saved.bytes.size() > 32);
+    saved.bytes[20] ^= std::byte{1};
+    copy.component->setState(&saved);
+    CHECK(copy.controller->getParamNormalized(id) == 0.5);
+    saved.bytes[20] ^= std::byte{1};
+    CHECK(copy.component->setState(&saved) == kResultOk);
+    CHECK(copy.controller->getParamNormalized(id) == 0.125);
+    copy.openEditor();
+    auto editor = copy.originalEditor();
+    CHECK(editor);
+    SendMessageW(editor, WM_LBUTTONDOWN, 0, 0);
+    pumpMessages();
+    CHECK(copy.handler.values.size() == 1 && copy.handler.values[0].second == 0.375);
+    CHECK(copy.controller->getParamNormalized(id) == 0.375);
+}
+static void stateThroughVst3(bool programs)
+{
+    auto path = packageStatePlugin(programs);
     ParameterPlugin first(path);
-    auto id = manifest.parameters[0].vst3Id;
+    auto id = require(readPackageManifest(path)).parameters.at(0).vst3Id;
     ParamID programId = 0;
     if (programs)
     {
@@ -492,6 +574,50 @@ static void stateThroughVst3(bool programs)
 }
 TEST("State.Vst3Entry") { stateThroughVst3(false); }
 TEST("State.Vst3Programs") { stateThroughVst3(true); }
+TEST("State.CopyIdleEditor")
+{
+    auto path = packageStatePlugin(false);
+    auto id = require(readPackageManifest(path)).parameters.at(0).vst3Id;
+    ParameterPlugin original(path), copy(path);
+    CHECK(original.controller->setParamNormalized(id, 0.625) == kResultOk);
+    TestStateStream saved;
+    CHECK(original.component->getState(&saved) == kResultOk);
+    CHECK(copy.component->setState(&saved) == kResultOk);
+    IAudioProcessor* raw = nullptr;
+    CHECK(copy.component->queryInterface(IAudioProcessor::iid, reinterpret_cast<void**>(&raw)) == kResultOk);
+    auto release = [](IAudioProcessor* audio) { audio->setProcessing(false); audio->release(); };
+    std::unique_ptr<IAudioProcessor, decltype(release)> audio(raw, release);
+    ProcessSetup setup {kOffline, kSample32, 64, 48000};
+    CHECK(audio->setupProcessing(setup) == kResultOk);
+    copy.component->activateBus(kAudio, kInput, 0, true);
+    copy.component->activateBus(kAudio, kOutput, 0, true);
+    CHECK(copy.component->setActive(true) == kResultOk);
+    CHECK(audio->setProcessing(true) == kResultOk);
+    copy.openEditor();
+    auto editor = copy.originalEditor();
+    CHECK(editor);
+    // A host can finish applying parameters with the FX active but no audio running.
+    CHECK(copy.controller->setParamNormalized(id, 0.125) == kResultOk);
+    ProcessData flush;
+    CHECK(audio->process(flush) == kResultOk);
+    pumpMessages();
+    SendMessageW(editor, WM_LBUTTONDOWN, 0, 0);
+    pumpMessages();
+    CHECK(copy.handler.values.size() == 1 && copy.handler.values[0].second == 0.375);
+    CHECK(copy.handler.begins == 1 && copy.handler.ends == 1);
+    CHECK(copy.controller->getParamNormalized(id) == 0.375);
+    CHECK(original.controller->getParamNormalized(id) == 0.625);
+    std::array<float, 64> input, left, right;
+    input.fill(1);
+    std::array<float*, 2> inputs {input.data(), input.data()}, outputs {left.data(), right.data()};
+    AudioBusBuffers in {}, out {};
+    in.numChannels = out.numChannels = 2; in.channelBuffers32 = inputs.data(); out.channelBuffers32 = outputs.data();
+    ProcessData data;
+    data.processMode = kOffline; data.numSamples = 64;
+    data.numInputs = data.numOutputs = 1; data.inputs = &in; data.outputs = &out;
+    CHECK(audio->process(data) == kResultOk);
+    for (float sample : left) CHECK(sample == 0.375f);
+}
 TEST("Editor.ContentScale")
 {
     auto root = std::filesystem::path(NYTERA_SOURCE_ROOT);

@@ -99,7 +99,7 @@ void Editor::refresh(bool recovered)
         attach();
         return;
     }
-    else if (auto diagnostic = processor.diagnostic(); diagnostic.isNotEmpty())
+    else if (auto diagnostic = processor.diagnostic(); attached || diagnostic.isNotEmpty())
         setDiagnostic(diagnostic);
     if (!attached) return;
     auto size = processor.bridge().editorSize();

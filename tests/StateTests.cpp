@@ -76,6 +76,29 @@ TEST("State.BeforeStartup")
         CHECK(std::all_of(left.begin(), left.end(), [](float value) { return value == 0.8f; }));
     }
 }
+TEST("State.ZeroFrameRelease")
+{
+    StateSession session;
+    require(session.client.prepare({48000, 64, 2, 2, true}));
+    session.client.enqueueParameter({0, 0, 0.125f, 1});
+    std::array<const float*, 2> inputs {};
+    std::array<float*, 2> outputs {};
+    CHECK(session.client.process(AudioBlockView{inputs, outputs, 0}, {}, {}) == ProcessResult::priming);
+    require(session.client.releaseAudio());
+    CHECK(require(session.client.captureState()).parameters.at(0) == 0.125f);
+}
+TEST("State.ResumeNotifications")
+{
+    StateSession session;
+    session.client.enqueueParameter({0, 0, 0.625f, 1});
+    auto state = require(session.client.captureState());
+    BridgeClient copy;
+    require(copy.restoreState(state));
+    require(copy.start(session.manifest, session.helper, session.source));
+    require(copy.prepare({48000, 64, 2, 2, true}));
+    CHECK(require(copy.parameterValues()).at(0) == 0.625f);
+    CHECK(require(copy.takeNotifications()).empty());
+}
 TEST("State.CaptureTimeout")
 {
     StateSession session;

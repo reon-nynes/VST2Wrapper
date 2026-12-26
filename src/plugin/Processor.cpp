@@ -44,11 +44,8 @@ Processor::~Processor()
 }
 void Processor::collectUpdates()
 {
-    if (!audioReady)
-    {
-        auto flushed = client.flushParameters();
-        if (auto* failure = std::get_if<Failure>(&flushed)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return; }
-    }
+    auto flushed = client.flushParameters(audioReady.load());
+    if (auto* failure = std::get_if<Failure>(&flushed)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return; }
     if (client.hasPendingUpdates(false))
     {
         notificationRevision = sourceRevision.load();
@@ -70,11 +67,20 @@ void Processor::collectUpdates()
                     notifications.push_back({0, static_cast<int32_t>(i), sequence, (*current)[i]});
         }
     }
-    if (displayRequest)
+    // Read source display text only once queued changes have reached the helper.
+    const auto sequence = client.parameterSequence();
+    if (client.hasPendingParameters()) { client.wake(); return; }
+    if (cleanDisplaySequence == sequence) return;
+    for (int visited = 0; visited < getParameters().size(); ++visited)
     {
-        auto display = client.parameterDisplay(displayRequest->descriptor.index);
-        if (auto* text = std::get_if<ParameterDisplay>(&display)) displayRequest->cacheDisplay(*text);
+        auto* parameter = static_cast<Parameter*>(getParameters()[static_cast<int>(displayCursor++ % getParameters().size())]);
+        if (!parameter->needsDisplay()) continue;
+        auto display = client.parameterDisplay(parameter->descriptor.index);
+        if (auto* text = std::get_if<ParameterDisplay>(&display)) parameter->cacheDisplay(*text);
+        client.wake();
+        return;
     }
+    cleanDisplaySequence = sequence;
 }
 void Processor::runUpdates(std::stop_token stop)
 {
@@ -142,26 +148,11 @@ void Processor::runUpdates(std::stop_token stop)
                 client.resetRetries();
                 deadline = Clock::time_point::max();
             }
-            // Resolve changed display strings off the host thread, one per refresh.
-            displayRequest = nullptr;
-            const auto sequence = client.parameterSequence();
-            if (cleanDisplaySequence != sequence)
-            {
-                for (int visited = 0; visited < getParameters().size(); ++visited)
-                {
-                    auto* parameter = static_cast<Parameter*>(getParameters()[static_cast<int>(displayCursor++ % getParameters().size())]);
-                    if (!parameter->needsDisplay()) continue;
-                    displayRequest = parameter;
-                    break;
-                }
-                if (!displayRequest) cleanDisplaySequence = sequence;
-            }
-            if (displayRequest || client.hasPendingUpdates(!audioReady))
+            if (cleanDisplaySequence != client.parameterSequence() || client.hasPendingUpdates(true))
             {
                 try { collectUpdates(); }
                 catch (const std::exception& e) { runtimeDiagnostic = juce::String::fromUTF8(e.what()); }
                 notify = !notifications.empty() || runtimeDiagnostic.isNotEmpty();
-                if (displayRequest) client.wake();
             }
         }
         nextRefresh = Clock::now() + microseconds(16667);
@@ -429,7 +420,9 @@ void Processor::getStateInformation(juce::MemoryBlock& destination)
 {
     std::lock_guard lock(lifecycleMutex);
     auto saved = client.lastState();
-    if (client.status().phase != BridgePhase::failed && (!saved || client.processId()))
+    // An unstarted copy can have new host edits on top of its pending state.
+    // Apply them in the source so the saved chunk and scalar values agree.
+    if (client.status().phase != BridgePhase::failed && (!saved || client.processId() || client.hasPendingParameters()))
     {
         auto started = startSource();
         if (auto* failure = std::get_if<Failure>(&started)) runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str());
@@ -460,6 +453,12 @@ void Processor::setStateInformation(const void* data, int size)
     if (auto* failure = std::get_if<Failure>(&valid)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); return; }
     auto restored = client.restoreState(state);
     if (auto* failure = std::get_if<Failure>(&restored)) { runtimeDiagnostic = juce::String::fromUTF8(failure->message.c_str()); audioReady = false; return; }
+    if (runtimeDiagnostic.isNotEmpty() && client.status().phase != BridgePhase::failed)
+    {
+        runtimeDiagnostic.clear();
+        uiPending = true;
+        triggerAsyncUpdate();
+    }
     ++sourceRevision;
     for (auto* parameter : getParameters()) static_cast<Parameter*>(parameter)->endSourceGesture();
     cacheState(state);

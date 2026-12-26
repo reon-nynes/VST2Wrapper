@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <bit>
+#include <utility>
 namespace nytera
 {
 static void trace(const char* stage)
@@ -216,6 +217,13 @@ Status Vst2Instance::prepare(const ProcessConfig& next)
     if (!std::isfinite(next.sampleRate) || next.sampleRate < 1000 || next.sampleRate > 768000
         || next.maximumBlock == 0 || next.maximumBlock > 65536)
         return Failure{ErrorCode::invalidData, "Invalid processing configuration"};
+    // Resume may publish intermediate program values as edits. The server restores
+    // the captured state after preparation, so these are never user gestures.
+    struct RestoreFlag
+    {
+        Vst2Instance* previous;
+        ~RestoreFlag() { applyingParameter = previous; }
+    } restore {std::exchange(applyingParameter, this)};
     suspend();
     config = next;
     callbackRate = next.sampleRate;

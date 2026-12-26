@@ -7,7 +7,6 @@
 #include <thread>
 namespace nytera
 {
-class Parameter;
 class Processor final : public juce::AudioProcessor, private juce::AsyncUpdater, private juce::VST3ClientExtensions
 {
 public:
@@ -76,7 +75,6 @@ private:
     std::optional<ProgramInfo> refreshedPrograms;
     std::atomic<uint64_t> sourceRevision {0};
     uint64_t notificationRevision = 0;
-    Parameter* displayRequest = nullptr;
     std::atomic<bool> retryClicked {false}, uiPending {false};
     bool recovered = false;
     std::condition_variable_any updateWake;

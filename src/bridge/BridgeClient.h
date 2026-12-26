@@ -30,6 +30,7 @@ public:
     bool takeRetry(bool clicked);
     void resetRetries();
     bool hasPendingUpdates(bool includeParameters) const noexcept;
+    bool hasPendingParameters() const noexcept;
     bool isCurrent(const HostNotification&) const noexcept;
     uint64_t parameterSequence() const noexcept;
     Result<std::vector<HostNotification>> takeNotifications();
@@ -43,7 +44,7 @@ public:
     void enqueueParameter(const ParameterEvent&) noexcept;
     Result<ParameterDisplay> parameterDisplay(uint32_t index);
     Result<std::vector<float>> parameterValues();
-    Status flushParameters();
+    Status flushParameters(bool deferNew = false);
     Result<StateEnvelope> captureState(std::chrono::milliseconds timeout = std::chrono::seconds(10));
     Status restoreState(const StateEnvelope&);
     std::optional<StateEnvelope> lastState() const;
