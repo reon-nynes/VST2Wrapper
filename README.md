@@ -1,6 +1,8 @@
-# Nytera VST2 Wrapper 1.0.0
+# Nytera VST2 Wrapper 1.1.0
 
 A Windows application that generates a dedicated **single-file x64 VST3** from an x86 or x64 VST2 DLL. Each output embeds its source DLL and matching helper. The converted plugin presents the source's original editor in REAPER.
+
+Version 1.1.0 fixes parameter recall when duplicating tracks and keeps the native editor responsive to host changes while audio is idle. See the [release notes](https://github.com/reon-nynes/VST2Wrapper/releases/tag/v1.1.0) for upgrade instructions.
 
 ## Run the application
 
@@ -33,13 +35,15 @@ Each generated editor has a thin header above the native controls. It shows the 
 
 Sharing requires identical helper builds and matching sharing modes. Each instance keeps its own audio buffers, parameters, state and editor. A crash silences every instance on that helper. Closing the last instance releases the process. If a plugin hangs, its thread can remain in the shared process until then. Use isolation for plugins that misbehave when loaded together. Use isolation or one helper per plugin if a plugin needs its DLL folder as the process working directory.
 
-Version 1.0.0 checks the broker's process identity and authenticated connection independently of Windows job membership. This allows shared bridges to be reused when a sandbox simulates job assignment. A shared bridge also watches for host exit and for its last instance to close.
+The wrapper checks the broker's process identity and authenticated connection independently of Windows job membership. This allows shared bridges to be reused when a sandbox simulates job assignment. A shared bridge also watches for host exit and for its last instance to close.
 
 The source's installation, activation, external data and installed runtimes remain prerequisites when the source relies on them. The import report lists statically declared DLL imports. Additional files loaded dynamically can be identified by the source's own diagnostics. Select portable support files where applicable and retest.
 
 ## State, cache and recovery
 
 REAPER projects retain a checksummed per-instance state envelope. The bridge copies VST2 bank/preset chunks when supported and falls back to the current program and reported parameters. It applies early project state before audible processing. The embedded source DLL remains in the `.vst3` file.
+
+Saving a copy before playback includes edits made since the copy was restored. If the host prepares an effect and then stops sending audio blocks, the background worker delivers pending edits to the source. Temporary parameter changes during VST2 audio preparation no longer appear as user automation.
 
 For a source without a bank chunk, the fallback captures its selected program and reported values. Edits held only in other programs depend on the source's bank-state support.
 
@@ -98,14 +102,14 @@ Core code is organized under `src/common`, `src/bridge`, `src/helper`, `src/pack
 The Windows release workflow runs when a `v*` tag is pushed or a GitHub release is published. It builds the x64 generator and templates plus both helper architectures on Windows Server 2022, runs the native test suites, and attaches the Windows ZIP, matching source ZIP and SHA-256 checksums to the tagged release. A manual workflow run on a branch uploads build artifacts for verification.
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 The Windows ZIP contains the staged application and runtime assets. The source ZIP includes the tagged project, patched JUCE sources, the pinned VST2 SDK and dependency Git metadata for an offline dependency rebuild. Build it with the same `scripts/Build.ps1` command. Packaging can also run locally after committing the source and building Release.
 
 ```powershell
-pwsh -File scripts/Package.ps1 -Version v1.0.0
+pwsh -File scripts/Package.ps1 -Version v1.1.0
 ```
 
 ## License
